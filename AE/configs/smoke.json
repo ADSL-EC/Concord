@@ -1,0 +1,80 @@
+{
+  "name": "four-node-smoke",
+  "smoke": true,
+  "parallelism": {
+    "nodes": 4,
+    "gpus_per_node": 8,
+    "tp": 8,
+    "pp": 4,
+    "dp": 1
+  },
+  "models": {
+    "smoke": {
+      "layers": 8,
+      "hidden_size": 1024,
+      "attention_heads": 16
+    }
+  },
+  "training": {
+    "sequence_length": 1024,
+    "vocab_size": 50257,
+    "micro_batch_size": 4,
+    "global_batch_size": 16,
+    "precision": "fp16",
+    "optimizer": "adam",
+    "mock_data": true
+  },
+  "schemes": [
+    "gemini2",
+    "gemini3",
+    "basic_ec",
+    "eccheck",
+    "concord"
+  ],
+  "sampling": {
+    "measured_repeats": 2,
+    "warmup_iterations": 1
+  },
+  "native_environment": {
+    "CONCORD_SEND_LANES_PER_PEER": "12",
+    "CONCORD_RECV_LANES_PER_PEER": "12",
+    "CONCORD_RDMA_LANES_PER_PEER": "24",
+    "CONCORD_LAYER_EXCHANGE_SEG": "12",
+    "CONCORD_LAYER_ENCODE_BATCH": "24",
+    "CONCORD_LAYER_EXCHANGE_CHUNK_MB": "32",
+    "CONCORD_ALLOW_UNSAFE_LANE_SHARING": "1"
+  },
+  "experiments": [
+    {
+      "id": "saving",
+      "figure": "fig09",
+      "models": [
+        "smoke"
+      ],
+      "operations": [
+        "save"
+      ]
+    },
+    {
+      "id": "recovery",
+      "figure": "fig10",
+      "models": [
+        "smoke"
+      ],
+      "operations": [
+        "sw",
+        "hw1"
+      ]
+    },
+    {
+      "id": "two_failures",
+      "figure": "fig11",
+      "models": [
+        "smoke"
+      ],
+      "operations": [
+        "hw2"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,139 @@
+% Include after \appendix. Load hyperref and fvextra in the preamble.
+\section{Artifact Appendix}
+
+\subsection*{Abstract}
+
+This artifact contains the implementation of Concord in
+Megatron-LM and the implementations of four comparison
+schemes: Gemini, Gemini3, BasicEC, and ECCheck.
+The evaluation package is designed to automate the
+compilation, execution, validation, and analysis of
+distributed in-memory checkpointing experiments.
+
+\subsection*{Scope}
+
+The main experiment uses GPT-2.7B on one A800 server.
+Each of four GPUs represents one logical node. We compare
+the five schemes using the metrics in Figures~9--11:
+saving and iteration time, recovery time after a
+software failure or the loss of one or two nodes,
+and wasted time after two-node failures.
+Gemini uses two replicas, so we exclude it from
+the two-node recovery experiment.
+
+The L20 experiments use four servers for GPT-10B,
+GPT-14B, and GPT-20B (Figures~9--10) and for two-node
+recovery with GPT-14B (Figure~11). We evaluate GPT-14B
+on 4, 8, and 16 servers for Figure~12. Figure~15(a,b)
+reuses the saving and single-node recovery runs.
+
+Both setups use in-process fault injection. Recovery
+time excludes failure detection, process restart, and
+communication group reconstruction. We report results
+separately from the paper's four-server A800 reference
+configuration.
+
+\subsection*{Contents}
+
+The artifact includes the following components:
+
+\begin{itemize}
+    \item \texttt{megatron/}: Concord and baseline
+    implementations, including their integration with
+    the training and checkpointing paths.
+
+    \item \texttt{AE/configs/}: cluster descriptions,
+    model configurations, and E2E experiment settings.
+
+    \item \texttt{AE/build.sh}: the planned entry point
+    for dependency checks and compilation on all workers.
+
+    \item \texttt{AE/run\_e2e.sh}: the planned entry point
+    for launching the main experiments and collecting
+    their measurements.
+
+    \item \texttt{AE/AE\_INSTRUCTION.md}: detailed
+    instructions for hardware access, environment
+    preparation, execution, and result interpretation.
+\end{itemize}
+
+\subsection*{Hosting}
+
+The artifact will be available at
+\url{https://github.com/XXXXXX}.
+
+
+\subsection*{Requirements}
+
+\paragraph{Hardware dependencies.}
+
+The main reference configuration consists of four
+servers, each equipped with eight NVIDIA A800-80GB GPUs
+and approximately 1~TB of host memory, connected through
+an aggregate 800~Gbps RDMA network.
+
+An NVIDIA L20 cluster may be used with a separate
+machine configuration. Its GPU capacity, intra-node
+interconnects, and RDMA network characteristics must be
+recorded, and its results must be distinguished from
+those obtained on the A800 reference platform.
+Sufficient host memory is required for checkpoint data,
+parity blocks, temporary buffers, and the training
+runtime.
+
+\paragraph{Software dependencies.}
+
+The artifact requires Linux, Python,
+a C++17 compiler, and the relevant build tools.
+The training stack requires an NVIDIA driver, CUDA,
+CUDA-enabled PyTorch with distributed and NCCL support,
+Transformer Engine, and NVIDIA Apex.
+
+Native checkpoint modules require pybind11, Intel ISA-L,
+Boost, and RDMA userspace libraries and provider drivers.
+Additional Python dependencies include NumPy, packaging,
+einops, netifaces, and the packages required by the
+selected tokenizer and training entry point.
+The experiments also require the GPT-2 tokenizer files
+and the configured preprocessed WikiText-en dataset.
+
+\subsection*{Evaluation Setup}
+
+\paragraph{Main experiment on A800.}
+Use one server with four A800 GPUs and two InfiniBand
+adapters. Follow \path{AE/A800_SINGLE.md} to configure
+the host and limit each logical node to 80~Gbps in
+each direction. From the repository root, build and
+run the main experiment.
+
+\begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
+bash AE/run_e2e.sh --platform a800 --build
+\end{Verbatim}
+
+\paragraph{Multi-node experiments on L20.}
+Follow \path{AE/AE_INSTRUCTION.md} to configure the
+workers. Use the same launcher for four-node experiments.
+The second command runs the scalability experiment
+on 4, 8, and 16 L20 servers.
+
+\begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
+bash AE/run_e2e.sh --platform l20 --build
+bash AE/run_scalability.sh --build
+\end{Verbatim}
+
+\paragraph{Results.}
+Each case has five measured repetitions after warm-up.
+Recovery runs reuse the saved checkpoint.
+Under \path{AE/results/}, open \path{a800-main/},
+\path{l20-main/}, or \path{l20-scale/} for the
+corresponding experiment. Each directory contains
+\path{summary.csv} for averages, \path{samples.csv}
+for individual measurements, and \path{breakdown.csv}
+for stage timings.
+
+To regenerate the main A800 tables, run
+
+\begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
+bash AE/report.sh \
+  --run-dir AE/results/a800-main
+\end{Verbatim}
