@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include "eccheck_code.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
@@ -483,6 +484,7 @@ private:
     struct DataBufferState {
         bool thread1_copied;
         bool thread2_copied;
+        bool p2p_copied = false;
     };
     std::unordered_map<uintptr_t, DataBufferState> data_buffer_states_;
     std::mutex data_buffer_state_mutex_;
@@ -928,7 +930,12 @@ private:
     EcRsEncodeJob ec_rs_encode_pool_shared_job_{};
     std::mutex ec_rs_encode_pool_work_mutex_;  // serialize encoder_1/encoder_2 dispatch
 
-    bool release_data_buffer_once(uintptr_t data_addr) {
+    bool data_needs_p2p_copy() const {
+        return !is_p2p_parity_sender() ||
+            (is_load_mode_ && is_two_failures_load_mode_ && rank_in_group_ == 2);
+    }
+
+    bool release_data_buffer_once(uintptr_t data_addr, bool p2p_copied = false) {
         if (data_addr == 0) {
             return false;
         }
@@ -938,6 +945,9 @@ private:
             if (it == data_buffer_states_.end()) {
                 return false;
             }
+            if (p2p_copied) it->second.p2p_copied = true;
+            if (!it->second.thread1_copied || !it->second.thread2_copied ||
+                    (data_needs_p2p_copy() && !it->second.p2p_copied)) return false;
             data_buffer_states_.erase(it);
         }
         {
@@ -1030,13 +1040,7 @@ private:
 #endif
 
     // EC parameters (k, rows=2) and tables
-    int k_;
-    int rows_;
-    int data_block_index_;
-    unsigned char *a_mat_;    // RS matrix (k * m)
-    unsigned char *g_tbls_;   // tables produced by ec_init_tables (32 * k * rows)
-    unsigned char load_parity_row_0_;
-    unsigned char load_parity_row_1_;
+    ckpt_eccheck::Code code_;
 
     // NCCL IDs stored as member variables (passed from Python via point-to-point exchange)
     std::vector<uint8_t> nccl_id_xor_send_;   // XOR send ID
@@ -1657,144 +1661,42 @@ private:
         });
     }
 
-    // Build one encode job for striped load-encode pool (ec_encode_data k=1,rows=1 is byte-independent).
-    bool try_build_load_encode_pool_job(
-        uintptr_t data_addr,
-        size_t size,
-        uintptr_t encoding_addr,
-        int parity_row_selector,
-        LoadEncodePoolJob* out) {
-        if (k_ <= 0 || rows_ != 2 || g_tbls_ == nullptr) {
-            out->data_addr = data_addr;
-            out->encoding_addr = encoding_addr;
-            out->size = size;
-            out->use_isal_ec = false;
-            out->gftbls_ptr = nullptr;
-            out->fallback_coeff = static_cast<uint8_t>(parity_row_selector & 0xFF);
-            return true;
-        }
-
-        int parity_idx = parity_row_selector;
-        if (parity_idx < 0 || parity_idx >= rows_) {
-            parity_idx = 0;
-        }
-
-        if (is_load_mode_ && failed_rank_in_group_ == 2) {
-            if (rank_in_group_ < 2) {
-                parity_idx = load_parity_row_0_;
-            } else if (rank_in_group_ < 4) {
-                parity_idx = load_parity_row_1_;
-            } else {
-                std::cerr << "ECCheck: [Rank " << rank_ << "] ERROR: Invalid rank_in_group " << rank_in_group_
-                          << " for load mode (expected 0-3)" << std::endl;
-                parity_idx = 1;
-            }
-            if (load_parity_row_0_ == 0 || load_parity_row_1_ == 0) {
-                std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: Load parity-row selector is 0"
-                          << std::endl;
-            }
-        }
-
-        if (data_block_index_ < 0 || data_block_index_ >= k_) {
-            std::cerr << "ECCheck: invalid data_block_index_=" << data_block_index_ << " for k=" << k_ << std::endl;
-            return false;
-        }
-
-        const size_t tbl_offset = (static_cast<size_t>(parity_idx * k_ + data_block_index_)) * 32u;
-        out->data_addr = data_addr;
-        out->encoding_addr = encoding_addr;
-        out->size = size;
-        out->use_isal_ec = true;
-        out->gftbls_ptr = g_tbls_ + tbl_offset;
-        out->fallback_coeff = 0;
-        return true;
+    unsigned char* coding_table(int parity_row_selector) {
+        if (is_load_mode_ && is_two_failures_load_mode_)
+            return code_.hw2_table(rank_in_group_, parity_row_selector);
+        if (is_load_mode_ && !is_two_failures_load_mode_ && failed_rank_in_group_ == 2)
+            return code_.hw1_table(rank_in_group_);
+        return code_.save_table(rank_in_group_, parity_row_selector);
     }
-    
-    void encode_with_parity_row(uintptr_t data_addr, size_t size, uintptr_t encoding_addr, int parity_row_selector) {
-        // Encode the chunk with the ISA-L table selected for this parity row.
-        // The selector is a row index when ISA-L tables are available; the fallback
-        // path uses its low byte as a simple scalar and is not equivalent RS decoding.
-        // Load mode: optional 16-thread striped pool (ECCHECK_ENCODE_CPU_LIST).
 
+    void encode_with_parity_row(uintptr_t data_addr, size_t size, uintptr_t encoding_addr,
+                                int parity_row_selector) {
+        auto* table = coding_table(parity_row_selector);
+        if (is_load_mode_ && !is_two_failures_load_mode_ &&
+                load_encode_pool_inited_.load(std::memory_order_acquire)) {
+            ModeAwareEncodeScopeTimer encode_timer(this);
+            LoadEncodePoolJob job{};
+            job.data_addr = data_addr;
+            job.encoding_addr = encoding_addr;
+            job.size = size;
+            job.use_isal_ec = true;
+            job.gftbls_ptr = table;
+            load_encode_pool_run_parallel(job);
+            return;
+        }
         if (ec_rs_encode_pool_inited_.load(std::memory_order_acquire)) {
-            // Save path: report one parity lane only, not both overlapped/serialized lanes.
             std::lock_guard<std::mutex> work_lk(ec_rs_encode_pool_work_mutex_);
-            int parity_idx = parity_row_selector;
-            if (parity_idx < 0 || parity_idx >= rows_) parity_idx = 0;
             ModeAwareEncodeScopeTimer encode_timer(
-                this, parity_idx == 0 || (is_load_mode_ && is_two_failures_load_mode_));
-            if (data_block_index_ >= 0 && data_block_index_ < k_) {
-                size_t tbl_off = (static_cast<size_t>(parity_idx * k_ + data_block_index_)) * 32u;
-                ec_rs_encode_pool_run_parallel(data_addr, encoding_addr, size, g_tbls_ + tbl_off);
-            }
+                this, parity_row_selector == 0 || (is_load_mode_ && is_two_failures_load_mode_));
+            ec_rs_encode_pool_run_parallel(data_addr, encoding_addr, size, table);
             return;
         }
         ModeAwareEncodeScopeTimer encode_timer(this);
-        if (load_encode_pool_inited_.load(std::memory_order_acquire)) {
-            LoadEncodePoolJob job{};
-            if (try_build_load_encode_pool_job(data_addr, size, encoding_addr, parity_row_selector, &job)) {
-                load_encode_pool_run_parallel(job);
-            }
-            return;
-        }
-
-        // Without initialized EC tables, retain the legacy byte-multiply fallback.
-        if (k_ <= 0 || rows_ != 2 || g_tbls_ == nullptr) {
-            uint8_t* data_ptr = reinterpret_cast<uint8_t*>(data_addr);
-            uint8_t* encoding_ptr = reinterpret_cast<uint8_t*>(encoding_addr);
-            for (size_t i = 0; i < size; ++i) {
-                encoding_ptr[i] = data_ptr[i] * (uint8_t)(parity_row_selector & 0xFF);
-            }
-            return;
-        }
-
-        unsigned char *data_ptr = reinterpret_cast<unsigned char*>(data_addr);
-        unsigned char *enc_ptr = reinterpret_cast<unsigned char*>(encoding_addr);
-
-        // Select the 32-byte table for the active parity row and data block.
-        int parity_idx = parity_row_selector;
-        if (parity_idx < 0 || parity_idx >= rows_) parity_idx = 0;
-
-        // Legacy single-failure load overrides the requested row with the stored
-        // row selector for the rig pair. Both selectors currently remain row 1;
-        // this path does not derive inverse-matrix decoding coefficients.
-        if (is_load_mode_ && failed_rank_in_group_ == 2) {
-            // Select the configured load parity row for this rig pair.
-            if (rank_in_group_ < 2) {
-                parity_idx = load_parity_row_0_;
-            } else if (rank_in_group_ < 4) {
-                parity_idx = load_parity_row_1_;
-            } else {
-                std::cerr << "ECCheck: [Rank " << rank_ << "] ERROR: Invalid rank_in_group " << rank_in_group_ << " for load mode (expected 0-3)" << std::endl;
-                parity_idx = 1;
-            }
-            
-            // Validation check
-            if (load_parity_row_0_ == 0 || load_parity_row_1_ == 0) {
-                std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: Load parity-row selector is 0" << std::endl;
-            }
-        }
-
-        // Ensure data_block_index_ in range
-        if (data_block_index_ < 0 || data_block_index_ >= k_) {
-            std::cerr << "ECCheck: invalid data_block_index_=" << data_block_index_ << " for k=" << k_ << std::endl;
-            return;
-        }
-
-        // Compute offset into g_tbls_: layout from ec_init_tables is for i in rows, j in k -> offset = (i*k + j) * 32
-        size_t offset = (size_t)((parity_idx * k_) + data_block_index_) * 32;
-        unsigned char *gftbls_ptr = g_tbls_ + offset;
-
-        // Prepare single-element arrays for ec_encode_data
-        unsigned char *srcs[1];
-        unsigned char *dests[1];
-        srcs[0] = data_ptr;
-        dests[0] = enc_ptr;
-
-        // Call ec_encode_data with len=size, k=1, rows=1, gftbls_ptr
-        ec_encode_data((int)size, 1, 1, gftbls_ptr, srcs, dests);
+        unsigned char* sources[] = {reinterpret_cast<unsigned char*>(data_addr)};
+        unsigned char* destinations[] = {reinterpret_cast<unsigned char*>(encoding_addr)};
+        ec_encode_data(static_cast<int>(size), 1, 1, table, sources, destinations);
     }
-    
+
     // Encoding Thread 1 worker
     void encoder_worker_1() {
         
@@ -1865,18 +1767,8 @@ private:
                     
                     // If both threads copied, check if we need to delay release for P2P
                     // For odd ranks, data buffer is needed by P2P worker, so delay release
-                    if (state.thread2_copied) {
-                        // In load mode, rank 1 and rank 2 don't send data, so data buffer should be released immediately
-                        // In save mode, even ranks release immediately, odd ranks release in P2P worker
-                        if (is_load_mode_ && failed_rank_in_group_ == 2 && (rank_in_group_ == 1 || rank_in_group_ == 2)) {
-                            release_data_after_state_update = true;
-                        } else if (is_p2p_parity_sender()) {
-                            // Save mode: parity senders release data buffer immediately
-                            // (P2P worker uses parity buffer instead)
-                            release_data_after_state_update = true;
-                        }
-                        // For data senders, data buffer will be released by P2P worker
-                    }
+                    if (state.thread1_copied && state.thread2_copied)
+                        release_data_after_state_update = true;
                 }
                 if (release_data_after_state_update) {
                     release_data_buffer_once(task.data_addr);
@@ -2047,18 +1939,8 @@ private:
                     
                     // If both threads copied, check if we need to delay release for P2P
                     // For odd ranks, data buffer is needed by P2P worker, so delay release
-                    if (state.thread1_copied) {
-                        // In load mode, rank 1 and rank 2 don't send data, so data buffer should be released immediately
-                        // In save mode, even ranks release immediately, odd ranks release in P2P worker
-                        if (is_load_mode_ && failed_rank_in_group_ == 2 && (rank_in_group_ == 1 || rank_in_group_ == 2)) {
-                            release_data_after_state_update = true;
-                        } else if (is_p2p_parity_sender()) {
-                            // Save mode: parity senders release data buffer immediately
-                            // (P2P worker uses parity buffer instead)
-                            release_data_after_state_update = true;
-                        }
-                        // For data senders, data buffer will be released by P2P worker
-                    }
+                    if (state.thread1_copied && state.thread2_copied)
+                        release_data_after_state_update = true;
                 }
                 if (release_data_after_state_update) {
                     release_data_buffer_once(task.data_addr);
@@ -2625,12 +2507,17 @@ private:
             }
             
             if (task.p2p_own_write_addr != 0 && task.p2p_partner_write_addr != 0 && task.parity_addr != 0) {
-                // Release parity buffer after XOR (single-node recovery loads via this path too)
-                if (task.parity_addr != 0 && task.parity_is_pooled) {
+                // Save parity stays live until P2P copies/sends it. Releasing it
+                // here lets the producer overwrite it before either consumer.
+                // Retain the existing single-node recovery scratch lifecycle.
+                if (is_load_mode_ && task.parity_addr != 0 && task.parity_is_pooled) {
                     std::lock_guard<std::mutex> lock(release_queue_mutex_);
                     parity_buffers_to_release_.push(task.parity_addr);
                 }
-                uintptr_t send_buffer = is_p2p_parity_sender() ? task.parity_addr : task.data_addr;
+                // HW2 rig2 retains/replicates its input parity p2 while XOR
+                // writes the recovered d2 into separate primary-state storage.
+                uintptr_t send_buffer = (task.two_failure_chunk && rank_in_group_ == 2)
+                    ? task.data_addr : (is_p2p_parity_sender() ? task.parity_addr : task.data_addr);
                 size_t p2p_send_size = is_p2p_parity_sender() ? task.size : task.p2p_data_size;
                 size_t p2p_send_zero_tail = is_p2p_parity_sender() ? 0 : task.size - p2p_send_size;
                 bool skip_p2p_send = (!is_p2p_parity_sender() && p2p_send_size == 0);
@@ -2684,7 +2571,9 @@ private:
                 encoding_buffers_to_release_.push(task.local_encoding_addr);
                 
                 // HW2 receive-ring slots have a separate lifecycle from pooled encoding buffers.
-                if (task.remote_encoding_addr != 0) {
+                // Save receives point into persistent, offset-addressed buffers;
+                // they are not scratch entries in the free encoding pool.
+                if (is_load_mode_ && task.remote_encoding_addr != 0) {
                     if (is_two_failures_load_mode_) {
                         two_failure_recv_buffers_to_release_.push(task.remote_encoding_addr);
                     } else {
@@ -2812,10 +2701,11 @@ private:
                 (task.size > 0 || task.zero_fill_tail_size > 0)) {
                 std::memset(reinterpret_cast<void*>(task.p2p_own_write_addr), 0,
                             task.size + task.zero_fill_tail_size);
-                if (!task.is_load_mode_transfer && !is_p2p_parity_sender() && task.data_addr != 0) {
-                    if (release_data_buffer_once(task.data_addr)) {
-                        task.data_addr = 0;
-                    }
+                if (!task.is_load_mode_transfer && data_needs_p2p_copy() && task.data_addr != 0) {
+                    // Mark this consumer exactly once; the final encoder or this
+                    // copy returns the buffer only after every consumer is done.
+                    release_data_buffer_once(task.data_addr, true);
+                    task.data_addr = 0;
                 }
             } else if (task.p2p_own_write_addr != 0 && task.send_buffer_addr != 0 && task.size > 0) {
 #ifdef __linux__
@@ -2835,10 +2725,11 @@ private:
                     std::memset(reinterpret_cast<void*>(task.p2p_own_write_addr + task.size),
                                 0, task.zero_fill_tail_size);
                 }
-                if (!task.is_load_mode_transfer && !is_p2p_parity_sender() && task.data_addr != 0) {
-                    if (release_data_buffer_once(task.data_addr)) {
-                        task.data_addr = 0;
-                    }
+                if (!task.is_load_mode_transfer && data_needs_p2p_copy() && task.data_addr != 0) {
+                    // Mark this consumer exactly once; the final encoder or this
+                    // copy returns the buffer only after every consumer is done.
+                    release_data_buffer_once(task.data_addr, true);
+                    task.data_addr = 0;
                 }
             } else if (task.p2p_own_write_addr == 0 && task.send_buffer_addr != 0 && task.size > 0) {
                 // Load path: direct send from provided buffer (typically mmap)
@@ -2944,22 +2835,7 @@ private:
             // Step 3: For load mode Step2, submit encoding task after P2P send completes
             if (task.is_load_mode_transfer && !task.is_step6_transfer && task.load_mode_data_addr != 0) {
                 // Submit the deferred encoding after Step 2 transmission completes.
-                LoadEncodingTask load_task;
-                bool found_task = false;
-                {
-                    std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
-                    auto it = pending_load_encoding_tasks_.find(task.load_mode_data_addr);
-                    if (it != pending_load_encoding_tasks_.end()) {
-                        load_task = it->second;
-                        pending_load_encoding_tasks_.erase(it);
-                        found_task = true;
-                    }
-                }
-                
-                if (found_task && load_task.data_addr != 0) {
-                    // Submit to the load encoding worker.
-                    submit_load_encoding_task(load_task);
-                } else {
+                if (!handoff_load_encoding_task(task.load_mode_data_addr)) {
                     std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: No pending load encoding task found for data_addr="
                               << task.load_mode_data_addr << std::endl;
                 }
@@ -2992,13 +2868,13 @@ private:
                     if (is_p2p_parity_sender() && task.parity_addr != 0 && task.parity_is_pooled) {
                         parity_buffers_to_release_.push(task.parity_addr);
                     }
-                    // For data senders (higher rank in P2P pair), release data buffer
-                    if (!is_p2p_parity_sender() && task.data_addr != 0) {
-                        release_data_buffer_once(task.data_addr);
-                    }
+                    // Data ownership is updated outside release_queue_mutex_.
                 }
             }
             
+            if (!task.is_load_mode_transfer && data_needs_p2p_copy() && task.data_addr != 0)
+                release_data_buffer_once(task.data_addr, true);
+
             if (!task.is_load_mode_transfer) {
                 ++next_save_sequence_id;
                 p2p_send_queue_cv_.notify_one();
@@ -3268,25 +3144,10 @@ private:
                 
                 // Submit the deferred encoding after Step 2 receive completion.
                 if (!task.is_step6_transfer) {
-                    LoadEncodingTask load_task;
-                bool found_task = false;
-                {
-                        std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
-                        auto it = pending_load_encoding_tasks_.find(task.data_buffer_addr);
-                        if (it != pending_load_encoding_tasks_.end()) {
-                            load_task = it->second;
-                            pending_load_encoding_tasks_.erase(it);
-                        found_task = true;
-                    }
-                }
-                
-                    if (found_task && load_task.data_addr != 0) {
-                        // Submit to the load encoding worker.
-                        submit_load_encoding_task(load_task);
-                } else {
+                    if (!handoff_load_encoding_task(task.data_buffer_addr)) {
                         std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: No pending load encoding task found for data_buffer="
                               << task.data_buffer_addr << std::endl;
-                }
+                    }
                 }
             }
             
@@ -3355,8 +3216,6 @@ public:
           load_step6_p2p_recv_worker_completed_(false), load_step6_p2p_recv_worker_sentinel_received_(false),
           nccl_xor_send_initialized_(false), nccl_xor_recv_initialized_(false),
           nccl_p2p_send_initialized_(false), nccl_p2p_recv_initialized_(false),
-          k_(0), rows_(0), data_block_index_(0), a_mat_(nullptr), g_tbls_(nullptr),
-          load_parity_row_0_(1), load_parity_row_1_(1),  // Legacy load selects row 1 for both rig pairs
           nccl_xor_send_init_completed_(false), nccl_xor_recv_init_completed_(false),
           nccl_p2p_send_init_completed_(false), nccl_p2p_recv_init_completed_(false),
           p2p_partner_rank_(p2p_partner_rank),
@@ -3376,35 +3235,9 @@ public:
         // Build P2P configuration
         build_p2p_config();
 
-        // Initialize EC params: k=2 per group, rows=2, data_block_index = rank_in_group / 2
-        rows_ = 2;
-        k_ = 2;
-        data_block_index_ = rank_in_group_ / 2;
-
-        if (k_ > 0) {
-            int m = k_ + rows_;
-            // allocate matrix a (k * m)
-            a_mat_ = (unsigned char*)malloc((size_t)k_ * (size_t)m);
-            if (a_mat_ == nullptr) {
-                std::cerr << "ECCheck: failed to allocate a_mat_" << std::endl;
-            } else {
-                // generate RS matrix
-                gf_gen_rs_matrix(a_mat_, m, k_);
-
-                // allocate g_tbls_: 32 * k * rows
-                size_t gtbls_size = 32 * (size_t)k_ * (size_t)rows_;
-                void *tmp = nullptr;
-                if (posix_memalign(&tmp, 32, gtbls_size) != 0) tmp = nullptr;
-                if (tmp == nullptr) tmp = malloc(gtbls_size);
-                g_tbls_ = reinterpret_cast<unsigned char*>(tmp);
-                if (g_tbls_ == nullptr) {
-                    std::cerr << "ECCheck: failed to allocate g_tbls_" << std::endl;
-                } else {
-                    // initialize tables using isa-l
-                    ec_init_tables(k_, rows_, a_mat_, g_tbls_);
-                }
-            }
-        }
+        // Coding is local to one logical four-rig group on every transport.
+        if (rank_in_group_ < 0 || rank_in_group_ >= ECCHECK_RANKS_PER_GROUP)
+            throw std::invalid_argument("ECCheck: logical rank_in_group must be 0..3");
 
         // Initialize NCCL communicators in main thread (before starting worker threads)
         // This ensures all ranks call ncclCommInitRank simultaneously (synchronized by Python barrier)
@@ -3429,8 +3262,6 @@ public:
         } else {
             cleanup_nccl();
         }
-        if (a_mat_) { free(a_mat_); a_mat_ = nullptr; }
-        if (g_tbls_) { free(g_tbls_); g_tbls_ = nullptr; }
     }
     
     // ASIO/RDMA constructor (accepts IP/Port parameters and RDMA flag)
@@ -3463,8 +3294,6 @@ public:
           load_step6_p2p_recv_worker_completed_(false), load_step6_p2p_recv_worker_sentinel_received_(false),
           nccl_xor_send_initialized_(false), nccl_xor_recv_initialized_(false),
           nccl_p2p_send_initialized_(false), nccl_p2p_recv_initialized_(false),
-          k_(0), rows_(0), data_block_index_(0), a_mat_(nullptr), g_tbls_(nullptr),
-          load_parity_row_0_(1), load_parity_row_1_(1),  // Legacy load selects row 1 for both rig pairs
           nccl_xor_send_init_completed_(false), nccl_xor_recv_init_completed_(false),
           nccl_p2p_send_init_completed_(false), nccl_p2p_recv_init_completed_(false),
           p2p_partner_rank_(p2p_partner_rank),
@@ -3491,39 +3320,9 @@ public:
         // Build P2P configuration
         build_p2p_config();
 
-        // Initialize EC params: k = world_size / 2, rows = 2, data_block_index = rank / 2
-        rows_ = 2;
-        if (world_size_ <= 0) {
-            k_ = 0;
-        } else {
-            k_ = world_size_ / 2;
-        }
-        data_block_index_ = rank_ / 2;
-
-        if (k_ > 0) {
-            int m = k_ + rows_;
-            // allocate matrix a (k * m)
-            a_mat_ = (unsigned char*)malloc((size_t)k_ * (size_t)m);
-            if (a_mat_ == nullptr) {
-                std::cerr << "ECCheck: failed to allocate a_mat_" << std::endl;
-            } else {
-                // generate RS matrix
-                gf_gen_rs_matrix(a_mat_, m, k_);
-
-                // allocate g_tbls_: 32 * k * rows
-                size_t gtbls_size = 32 * (size_t)k_ * (size_t)rows_;
-                void *tmp = nullptr;
-                if (posix_memalign(&tmp, 32, gtbls_size) != 0) tmp = nullptr;
-                if (tmp == nullptr) tmp = malloc(gtbls_size);
-                g_tbls_ = reinterpret_cast<unsigned char*>(tmp);
-                if (g_tbls_ == nullptr) {
-                    std::cerr << "ECCheck: failed to allocate g_tbls_" << std::endl;
-                } else {
-                    // initialize tables using isa-l
-                    ec_init_tables(k_, rows_, a_mat_, g_tbls_);
-                }
-            }
-        }
+        // Coding is local to one logical four-rig group on every transport.
+        if (rank_in_group_ < 0 || rank_in_group_ >= ECCHECK_RANKS_PER_GROUP)
+            throw std::invalid_argument("ECCheck: logical rank_in_group must be 0..3");
 
         // Initialize ASIO connections in main thread (before starting worker threads)
         // Note: Using synchronous connect/accept
@@ -3999,6 +3798,13 @@ public:
         }
     }
 
+    void check_save_error() {
+        if (save_pipeline_error_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(save_pipeline_error_mutex_);
+            throw std::runtime_error("ECCheck save pipeline failed: " + save_pipeline_error_message_);
+        }
+    }
+
     void wait_for_encoding_completion() {
         if (is_two_failures_load_mode_) {
             // Two-failure mode: wait for save-path workers (encoder threads,
@@ -4228,6 +4034,13 @@ public:
                                           bool remote_is_zero_tail = false,
                                           bool p2p_data_is_zero_tail = false,
                                           size_t p2p_data_size = 0) {
+        // Publish buffer ownership before workers can consume the task.
+        if (data_addr != 0 && size != 0) {
+            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
+            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
+                data_buffer_states_[data_addr] = {false, false};
+            }
+        }
         size_t sequence_id = 0;
         if (data_addr != 0 || size != 0) {
             save_cycle_active_.store(true, std::memory_order_release);
@@ -4242,12 +4055,6 @@ public:
         }
         encoding_tasks_1_cv_.notify_one();
         
-        if (data_addr != 0 && size != 0) {
-            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
-            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
-                data_buffer_states_[data_addr] = {false, false};
-            }
-        }
     }
     
     void submit_data_for_encoding_thread2(uintptr_t data_addr, size_t size,
@@ -4258,6 +4065,13 @@ public:
                                           bool remote_is_zero_tail = false,
                                           bool p2p_data_is_zero_tail = false,
                                           size_t p2p_data_size = 0) {
+        // Publish buffer ownership before workers can consume the task.
+        if (data_addr != 0 && size != 0) {
+            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
+            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
+                data_buffer_states_[data_addr] = {false, false};
+            }
+        }
         size_t sequence_id = 0;
         if (data_addr != 0 || size != 0) {
             save_cycle_active_.store(true, std::memory_order_release);
@@ -4272,12 +4086,6 @@ public:
         }
         encoding_tasks_2_cv_.notify_one();
 
-        if (data_addr != 0 && size != 0) {
-            std::lock_guard<std::mutex> lock(data_buffer_state_mutex_);
-            if (data_buffer_states_.find(data_addr) == data_buffer_states_.end()) {
-                data_buffer_states_[data_addr] = {false, false};
-            }
-        }
     }
     
     std::vector<uintptr_t> get_data_buffers_to_release() {
@@ -4428,7 +4236,7 @@ public:
                     size,                  // size
                     true,                  // is_load_mode_transfer
                     false,                 // is_step6_transfer (Step2, not Step6)
-                    recv_data_buffer_addr, // Final data is already at this address
+                load_mode_data_addr ? load_mode_data_addr : recv_data_buffer_addr,
                     false,
                     0,
                     0
@@ -4628,23 +4436,22 @@ public:
         if (rank_in_group_ == 0 || rank_in_group_ == 3) {
             // Submit the Step 2 P2P send.
             if (step2_send_addr != 0 && step2_size > 0) {
-                submit_load_p2p_transfer(step2_send_addr, 0, step2_size, true, data_addr);
-                
+                // Publish before waking the P2P worker.
                 // Defer encoding until the P2P send completes.
                 {
                     std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
                     pending_load_encoding_tasks_[data_addr] = load_task;
                 }
+                submit_load_p2p_transfer(step2_send_addr, 0, step2_size, true, data_addr);
             }
         } else if (rank_in_group_ == 1 || rank_in_group_ == 2) {
             // Submit the Step 2 P2P receive.
             if (step2_recv_data_addr != 0 && step2_size > 0) {
-                submit_load_p2p_transfer(0, step2_recv_data_addr, step2_size, false, 0);
-                
                 {
                     std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
-                    pending_load_encoding_tasks_[step2_recv_data_addr] = load_task;
+                    pending_load_encoding_tasks_[data_addr] = load_task;
                 }
+                submit_load_p2p_transfer(0, step2_recv_data_addr, step2_size, false, data_addr);
             }
         }
     }
@@ -4686,11 +4493,9 @@ public:
         const size_t sequence_id_2 = save_sequence_id_thread2_.fetch_add(1, std::memory_order_relaxed);
         const uintptr_t row0_xor_output_addr =
             (rank_in_group_ == 2 && recovered_write_addr != 0) ? recovered_write_addr : own_write_addr;
-        const uintptr_t row0_p2p_own_addr =
-            (rank_in_group_ == 2 && recovered_write_addr != 0) ? recovered_write_addr : own_write_addr;
+        const uintptr_t row0_p2p_own_addr = own_write_addr;
         const uintptr_t row1_xor_output_addr = own_write_addr;
-        const uintptr_t row1_p2p_recv_addr =
-            (rank_in_group_ == 1 && recovered_write_addr != 0) ? recovered_write_addr : partner_write_addr;
+        const uintptr_t row1_p2p_recv_addr = partner_write_addr;
 
         // Only row 0 recovers rig2 via XOR, and only row 1 recovers rig1 via
         // the downstream P2P receive. Non-receiver encoder tasks carry ordinary
@@ -4974,10 +4779,24 @@ public:
         }
         load_encoding_tasks_cv_.notify_one();
     }
+
+    bool handoff_load_encoding_task(uintptr_t data_addr) {
+        // The encoder's sentinel check observes both containers. Moving between
+        // them atomically prevents it from declaring completion during a gap.
+        {
+            std::scoped_lock lock(load_encoding_tasks_mutex_, pending_load_encoding_tasks_mutex_);
+            auto it = pending_load_encoding_tasks_.find(data_addr);
+            if (it == pending_load_encoding_tasks_.end()) return false;
+            load_encoding_tasks_.push(it->second);
+            pending_load_encoding_tasks_.erase(it);
+        }
+        load_encoding_tasks_cv_.notify_one();
+        return true;
+    }
     
     // Submit the Step 6 d3 transfer from rig3 to rig2.
-    void submit_load_step6_p2p_send(uintptr_t parity_addr, size_t size) {
-        if (rank_ != 3) {
+    void submit_load_step6_p2p_send(uintptr_t parity_addr, size_t size, bool parity_is_pooled = true) {
+        if (rank_in_group_ != 3) {
             std::cerr << "ECCheck: [Rank " << rank_
                       << "] submit_load_step6_p2p_send called but rank is not 3" << std::endl;
             return;
@@ -4995,7 +4814,8 @@ public:
                 true,                     // is_step6_transfer
                 0,                        // load_mode_data_addr is unused in Step 6
                 0,
-                0
+                0,
+                parity_is_pooled
             });
         }
         load_step6_p2p_send_queue_cv_.notify_one();
@@ -5003,7 +4823,7 @@ public:
     
     // Submit the Step 6 d3 receive on rig2.
     void submit_load_step6_p2p_recv(uintptr_t partner_buffer_addr, size_t size) {
-        if (rank_ != 2) {
+        if (rank_in_group_ != 2) {
             std::cerr << "ECCheck: [Rank " << rank_
                       << "] submit_load_step6_p2p_recv called but rank is not 2" << std::endl;
             return;
@@ -5682,9 +5502,9 @@ public:
         }
         if (len == 0) return;
         void* xor_array[3] = {
-            reinterpret_cast<void*>(job.dst + off),
             reinterpret_cast<void*>(job.src1 + off),
             reinterpret_cast<void*>(job.src2 + off),
+            reinterpret_cast<void*>(job.dst + off),
         };
         xor_gen(3, static_cast<int>(len), xor_array);
     }
@@ -5841,10 +5661,7 @@ public:
                     encoding_buffers_to_release_.push(task.local_encoding_addr);
                 }
                 
-                // Release remote encoding buffer (received encoding)
-                if (task.remote_encoding_addr != 0) {
-                    encoding_buffers_to_release_.push(task.remote_encoding_addr);
-                }
+                // Remote encoding lives in persistent receive storage, not the pool.
             }
             
             // Release parity buffer after XOR (single-node recovery)
@@ -5964,21 +5781,7 @@ public:
             
             // Step2: After P2P send completes, submit encoding task
             if (!task.is_step6_transfer && task.load_mode_data_addr != 0) {
-                LoadEncodingTask load_task;
-                bool found_task = false;
-                {
-                    std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
-                    auto it = pending_load_encoding_tasks_.find(task.load_mode_data_addr);
-                    if (it != pending_load_encoding_tasks_.end()) {
-                        load_task = it->second;
-                        pending_load_encoding_tasks_.erase(it);
-                        found_task = true;
-                    }
-                }
-                
-                if (found_task && load_task.data_addr != 0) {
-                    submit_load_encoding_task(load_task);
-                } else {
+                if (!handoff_load_encoding_task(task.load_mode_data_addr)) {
                     std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: No pending load encoding task found for data_addr="
                               << task.load_mode_data_addr << std::endl;
                 }
@@ -6122,21 +5925,7 @@ public:
                 }
                 
                 // Submit encoding task to load worker
-                LoadEncodingTask load_task;
-                bool found_task = false;
-                {
-                    std::lock_guard<std::mutex> lock(pending_load_encoding_tasks_mutex_);
-                    auto it = pending_load_encoding_tasks_.find(task.data_buffer_addr);
-                    if (it != pending_load_encoding_tasks_.end()) {
-                        load_task = it->second;
-                        pending_load_encoding_tasks_.erase(it);
-                        found_task = true;
-                    }
-                }
-                
-                if (found_task && load_task.data_addr != 0) {
-                    submit_load_encoding_task(load_task);
-                } else {
+                if (!handoff_load_encoding_task(task.data_buffer_addr)) {
                     std::cerr << "ECCheck: [Rank " << rank_ << "] WARNING: No pending load encoding task found for data_buffer="
                               << task.data_buffer_addr << std::endl;
                 }
@@ -7029,7 +6818,10 @@ public:
                                 IBV_ACCESS_REMOTE_READ);
         
         if (!mr) {
-            throw std::runtime_error("Failed to register memory region for RDMA");
+            const int error = errno;
+            throw std::runtime_error("Failed to register memory region for RDMA: bytes="
+                + std::to_string(size) + " errno=" + std::to_string(error)
+                + " (" + std::strerror(error) + ")");
         }
         
         rdma_registered_buffers_[addr] = {mr, addr, size};
@@ -7062,6 +6854,21 @@ public:
 };
 
 PYBIND11_MODULE(eccheck_native, m) {
+    m.def("coding_probe", []() {
+        ckpt_eccheck::Code code;
+        std::vector<int> result(code.matrix.begin(), code.matrix.end());
+        for (int row = 0; row < 2; ++row) {
+            for (int rig : {0, 2}) {
+                std::array<unsigned char, 64> input{}, output{};
+                input.fill(133);
+                unsigned char* sources[] = {input.data()};
+                unsigned char* destinations[] = {output.data()};
+                ec_encode_data(64, 1, 1, code.save_table(rig, row), sources, destinations);
+                result.push_back(output[0]);
+            }
+        }
+        return result;
+    });
     // Module-level function: Check RDMA availability
     m.def("is_rdma_available", &is_rdma_available, 
           "Check if RDMA is available on this system");
@@ -7074,6 +6881,10 @@ PYBIND11_MODULE(eccheck_native, m) {
     
     // Class definition
     pybind11::class_<ECCHECKNative>(m, "ECCHECKNative")
+        .def_static("async_save_gil_safe", []() { return true; })
+        .def_static("coding_layout", []() { return "rs2-parity-v3"; })
+        .def("check_save_error", &ECCHECKNative::check_save_error,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         // NCCL constructor (with optional rank_in_group for multi-rank)
         .def(pybind11::init<int, int, int, const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::vector<uint8_t>&, int, int>(),
              pybind11::arg("rank"), pybind11::arg("world_size"), pybind11::arg("paired_rank"),
@@ -7100,7 +6911,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("use_rdma") = false, pybind11::arg("rank_in_group") = -1,
              pybind11::arg("p2p_partner_rank") = -1)
         .def("set_buffer_addresses", &ECCHECKNative::set_buffer_addresses)
-        .def("reset_encoding_completion_flags", &ECCHECKNative::reset_encoding_completion_flags)
+        .def("reset_encoding_completion_flags", &ECCHECKNative::reset_encoding_completion_flags,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_for_encoding_completion", &ECCHECKNative::wait_for_encoding_completion,
              pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_for_two_failure_chunk_completion",
@@ -7121,7 +6933,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("local_is_zero_tail") = false,
              pybind11::arg("remote_is_zero_tail") = false,
              pybind11::arg("p2p_data_is_zero_tail") = false,
-             pybind11::arg("p2p_data_size") = 0)
+             pybind11::arg("p2p_data_size") = 0,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("submit_data_for_encoding_thread2", &ECCHECKNative::submit_data_for_encoding_thread2,
              pybind11::arg("data_addr") = 0,
              pybind11::arg("size") = 0,
@@ -7134,7 +6947,8 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("local_is_zero_tail") = false,
              pybind11::arg("remote_is_zero_tail") = false,
              pybind11::arg("p2p_data_is_zero_tail") = false,
-             pybind11::arg("p2p_data_size") = 0)
+             pybind11::arg("p2p_data_size") = 0,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("get_data_buffers_to_release", &ECCHECKNative::get_data_buffers_to_release)
         .def("get_encoding_buffers_to_release", &ECCHECKNative::get_encoding_buffers_to_release)
         .def("get_two_failure_recv_buffers_to_release", &ECCHECKNative::get_two_failure_recv_buffers_to_release)
@@ -7183,7 +6997,8 @@ PYBIND11_MODULE(eccheck_native, m) {
         .def("submit_load_step6_p2p_send", &ECCHECKNative::submit_load_step6_p2p_send,
              "Submit Step6 P2P send task (rank3 sends d3 to rank2)",
              pybind11::arg("parity_addr") = 0,
-             pybind11::arg("size") = 0)
+             pybind11::arg("size") = 0,
+             pybind11::arg("parity_is_pooled") = true)
         .def("submit_load_step6_p2p_recv", &ECCHECKNative::submit_load_step6_p2p_recv,
              "Submit Step6 P2P recv task (rank2 receives d3)",
              pybind11::arg("partner_buffer_addr") = 0,
@@ -7202,8 +7017,10 @@ PYBIND11_MODULE(eccheck_native, m) {
              pybind11::arg("buffer_addr"), pybind11::arg("size"))
         .def("register_buffer", &ECCHECKNative::register_buffer,
              "Register buffer for RDMA operations",
-             pybind11::arg("addr"), pybind11::arg("size"))
+             pybind11::arg("addr"), pybind11::arg("size"),
+             pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("unregister_buffer", &ECCHECKNative::unregister_buffer,
              "Unregister buffer for RDMA operations",
-             pybind11::arg("addr"));
+             pybind11::arg("addr"),
+             pybind11::call_guard<pybind11::gil_scoped_release>());
 }

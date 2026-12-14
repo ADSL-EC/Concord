@@ -339,6 +339,7 @@ ext_modules = [
     Pybind11Extension(
         "eccheck_native",
         sources=["eccheck_native.cpp"],
+        depends=["eccheck_code.h"],
         include_dirs=[
             *torch_include,
             pybind11_include,

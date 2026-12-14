@@ -2126,15 +2126,16 @@ private:
                                  IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
                                  IBV_ACCESS_REMOTE_READ);
         if (!mr) {
+            const int error = errno;
             if (require_registered_mr_) {
                 throw std::runtime_error(
-                    "Concord RDMA: ibv_reg_mr failed for save pipeline (addr=0x" +
+                    "Concord RDMA: ibv_reg_mr failed for save pipeline (addr=" +
                     std::to_string(addr) + " size=" + std::to_string(size) +
-                    ", GPU pointers need nvidia-peermem for GDR)");
+                    " errno=" + std::to_string(error) + " (" + std::strerror(error) + "))");
             }
             std::cerr << "[Concord RDMA] WARNING: ibv_reg_mr failed for addr=0x"
                       << std::hex << addr << " size=" << std::dec << size
-                      << " (GPU pointers need nvidia-peermem for GDR)" << std::endl;
+                      << " errno=" << error << " (" << std::strerror(error) << ")" << std::endl;
             return;
         }
 

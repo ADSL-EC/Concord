@@ -6,6 +6,7 @@ import glob as _glob_module
 import importlib.util as _importlib_util
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import IntEnum
 from logging import getLogger
@@ -118,6 +119,8 @@ class ConcordManager:
         if hasattr(self, "_initialized") and self._initialized:
             return
         self._concord_native: Any = None
+        self._exchange_pool: Optional[ThreadPoolExecutor] = None
+        self._exchange_pool_size = 0
         self._rdma_registered_addrs: set = set()
         self._registered_save_buffer_owners: Dict[int, torch.Tensor] = {}
         self._layer_block_sizes: Optional[Dict[int, int]] = None
@@ -1281,8 +1284,33 @@ class ConcordManager:
         if empty_cuda_cache and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def exchange_pool(self, lanes: int) -> Optional[ThreadPoolExecutor]:
+        """One slot per blocking send/receive lane, reused across sequential saves."""
+        enabled = os.environ.get("CONCORD_REUSE_EXCHANGE_THREADS", "0")
+        if enabled not in ("0", "1"):
+            raise ValueError("CONCORD_REUSE_EXCHANGE_THREADS must be 0 or 1")
+        if enabled == "0" or not lanes:
+            self._close_exchange_pool()
+            return None
+        # An undersized pool could block every sender waiting for queued receivers.
+        if self._exchange_pool_size < lanes:
+            self._close_exchange_pool()
+            self._exchange_pool = ThreadPoolExecutor(
+                max_workers=lanes, thread_name_prefix="concord-layer-exchange"
+            )
+            self._exchange_pool_size = lanes
+            logger.info("Concord created reusable layer exchange pool, lanes=%d", lanes)
+        return self._exchange_pool
+
+    def _close_exchange_pool(self) -> None:
+        if self._exchange_pool is not None:
+            self._exchange_pool.shutdown(wait=True)
+            self._exchange_pool = None
+            self._exchange_pool_size = 0
+
     def stop(self) -> None:
         """Stop C++ encode workers and RS pool (synchronous teardown)."""
+        self._close_exchange_pool()
         if self._concord_native is None or not hasattr(self._concord_native, "stop"):
             return
         try:

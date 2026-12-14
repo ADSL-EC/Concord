@@ -1135,8 +1135,8 @@ def _recovery_prealloc_buffers(
             if manager.use_rdma:
                 manager.register_buffer(buf)
     elif info and not info.get("is_sender"):
-        tensor_size = sum(
-            m.size_bytes for m in _recovery_meta.get(rank, {}).get("tensor_infos", [])
+        tensor_size = tensor_layout_size(
+            _recovery_meta.get(rank, {}).get("tensor_infos", [])
         ) or info.get("combined_size", 0)
         if tensor_size > 0:
             if reuse_workspace:
@@ -1215,7 +1215,7 @@ def _hw_recovery_transfer(manager: GeminiReplicasManager, rank: int) -> torch.Te
     else:
         sender = info["sender"]
         tensor_size = (
-            sum(m.size_bytes for m in _recovery_meta.get(rank, {}).get("tensor_infos", []))
+            tensor_layout_size(_recovery_meta.get(rank, {}).get("tensor_infos", []))
             or info["combined_size"]
         )
         recv_buf = _hw_recv_bufs.get(rank)
@@ -1378,7 +1378,7 @@ def _replica_recovery_preload(checkpoint_dir: Path, rank: int, world_size: int) 
             meta = sender_meta.get(src)
             if meta is None:
                 continue
-            tensor_size = sum(m.size_bytes for m in meta.get("tensor_infos", []))
+            tensor_size = tensor_layout_size(meta.get("tensor_infos", []))
             _replica_tensor_sizes[src] = tensor_size
 
 

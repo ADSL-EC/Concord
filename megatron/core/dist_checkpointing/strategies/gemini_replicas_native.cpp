@@ -936,7 +936,10 @@ public:
         ibv_mr* mr = ibv_reg_mr(pd_, reinterpret_cast<void*>(addr), size,
                                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
         if (!mr) {
-            throw std::runtime_error("Failed to register buffer for RDMA");
+            const int error = errno;
+            throw std::runtime_error("Failed to register buffer for RDMA: addr="
+                + std::to_string(addr) + " bytes=" + std::to_string(size)
+                + " errno=" + std::to_string(error) + " (" + std::strerror(error) + ")");
         }
         
         registered_buffers_[addr] = {mr, addr, size};

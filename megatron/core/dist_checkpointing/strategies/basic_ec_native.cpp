@@ -975,7 +975,10 @@ public:
                                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
 
         if (!mr) {
-            throw std::runtime_error("Failed to register memory region for RDMA");
+            const int error = errno;
+            throw std::runtime_error("Failed to register memory region for RDMA: addr="
+                + std::to_string(addr) + " bytes=" + std::to_string(size)
+                + " errno=" + std::to_string(error) + " (" + std::strerror(error) + ")");
         }
 
         rdma_registered_buffers_[addr] = {mr, addr, size};

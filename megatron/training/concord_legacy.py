@@ -3344,6 +3344,38 @@ def _build_layer_exchange_plan(
     return send_blocks, recv_blocks, encoder_sids
 
 
+def _stage_layer_exchange_mirror(ctx: Dict[str, Any], pack_stream) -> None:
+    """Record one completion event for each copied source block and chunk."""
+    prepared = ctx["prepared"]
+    result = prepared["result"]
+    block_size = int(result.block_size)
+    chunks = ctx["chunks"]
+    layer_gpu = prepared["layer_bufs"].layer_buf_gpu
+    layer_mirror_cpu = prepared["layer_bufs"].layer_mirror_cpu
+    stage_pack_t0 = time.time()
+    d2h_chunk_events: Dict[Tuple[int, int], torch.cuda.Event] = {}
+    with torch.cuda.stream(pack_stream):
+        d2h_start_event = torch.cuda.Event(enable_timing=True)
+        d2h_end_event = torch.cuda.Event(enable_timing=True)
+        d2h_start_event.record(pack_stream)
+        for block_idx in range(int(result.n_filled_blocks)):
+            for chunk_idx, chunk_offset, chunk_length in chunks:
+                start = block_idx * block_size + chunk_offset
+                end = start + chunk_length
+                layer_mirror_cpu[start:end].copy_(layer_gpu[start:end], non_blocking=True)
+                chunk_event = torch.cuda.Event()
+                chunk_event.record(pack_stream)
+                d2h_chunk_events[(block_idx, chunk_idx)] = chunk_event
+        d2h_end_event.record(pack_stream)
+    stage_pack_s = time.time() - stage_pack_t0
+    ctx.update(
+        d2h_start_event=d2h_start_event,
+        d2h_end_event=d2h_end_event,
+        d2h_chunk_events=d2h_chunk_events,
+        stage_pack_s=stage_pack_s,
+    )
+
+
 def _prepare_layer_exchange_network(
     manager,
     native,
@@ -3355,7 +3387,7 @@ def _prepare_layer_exchange_network(
     exchange_chunk_bytes: int,
     layer_exchange_lanes: int,
 ) -> Dict[str, Any]:
-    """Stage one canonical layer mirror and build deterministic RDMA tasks."""
+    """Build deterministic RDMA tasks. A None stream defers staging until receive setup."""
     result = prepared["result"]
     layer_bufs = prepared["layer_bufs"]
     layer_idx = int(result.layer_idx)
@@ -3399,23 +3431,6 @@ def _prepare_layer_exchange_network(
         raise RuntimeError(
             f"Concord layer exchange: canonical mirror too small for layer {layer_idx}"
         )
-
-    stage_pack_t0 = time.time()
-    d2h_chunk_events: Dict[Tuple[int, int], torch.cuda.Event] = {}
-    with torch.cuda.stream(pack_stream):
-        d2h_start_event = torch.cuda.Event(enable_timing=True)
-        d2h_end_event = torch.cuda.Event(enable_timing=True)
-        d2h_start_event.record(pack_stream)
-        for block_idx in range(int(result.n_filled_blocks)):
-            for chunk_idx, chunk_offset, chunk_length in chunks:
-                start = block_idx * block_size + chunk_offset
-                end = start + chunk_length
-                layer_mirror_cpu[start:end].copy_(layer_gpu[start:end], non_blocking=True)
-                chunk_event = torch.cuda.Event()
-                chunk_event.record(pack_stream)
-                d2h_chunk_events[(block_idx, chunk_idx)] = chunk_event
-        d2h_end_event.record(pack_stream)
-    stage_pack_s = time.time() - stage_pack_t0
 
     recv_offsets: Dict[int, Dict[int, int]] = {}
     for src_node, blocks in recv_blocks.items():
@@ -3565,22 +3580,20 @@ def _prepare_layer_exchange_network(
         "done_event": done_event,
         "errors": [],
         "start_time": time.time(),
-        "d2h_start_event": d2h_start_event,
-        "d2h_end_event": d2h_end_event,
-        "d2h_chunk_events": d2h_chunk_events,
         "send_source_tensor": layer_gpu if use_gdr else layer_mirror_cpu,
         "remote_source_tensors": list(layer_bufs.remote_layer_bufs.values()),
         "gdr_enabled": bool(use_gdr),
         "exchange_chunk_bytes": exchange_chunk_bytes,
         "chunks": chunks,
         "chunks_per_block": chunks_per_block,
-        "stage_pack_s": stage_pack_s,
         "stage_pack_bytes": payload_bytes,
         "stage_pack_blocks": int(result.n_filled_blocks),
         "mirror_ready_lock": threading.Lock(),
         "mirror_ready_wait_sum_s": 0.0,
         "mirror_ready_wait_max_s": 0.0,
     }
+    if pack_stream is not None:
+        _stage_layer_exchange_mirror(ctx, pack_stream)
     encode_specs = _build_layer_exchange_encode_specs(manager, ctx, n)
     ready_queue: queue.Queue = queue.Queue()
     ready_pending_remote = {key: set(spec["remote_deps"]) for key, spec in encode_specs.items()}
@@ -4319,11 +4332,16 @@ def save_concord_legacy_checkpoint(
     layer_frontier_order_id = 0
     if exchange_chunk_bytes > 0:
         layer_frontier_order = os.environ.get("CONCORD_LAYER_FRONTIER_ORDER", "chunk_layer_sid")
-        frontier_order_ids = {"chunk_layer_sid": 0, "chunk_sid_layer": 1, "critical_frontier": 2}
+        frontier_order_ids = {
+            "chunk_layer_sid": 0,
+            "chunk_sid_layer": 1,
+            "critical_frontier": 2,
+            "layer_sid_chunk": 3,
+        }
         if layer_frontier_order not in frontier_order_ids:
             raise RuntimeError(
                 "CONCORD_LAYER_FRONTIER_ORDER must be one of "
-                "chunk_layer_sid, chunk_sid_layer, or critical_frontier"
+                "chunk_layer_sid, chunk_sid_layer, critical_frontier, or layer_sid_chunk"
             )
         layer_frontier_order_id = frontier_order_ids[layer_frontier_order]
     if use_layer_exchange_encode:
@@ -4573,6 +4591,9 @@ def save_concord_legacy_checkpoint(
             return
 
     if use_layer_exchange_encode:
+        # With host sends, keep the receive-side barrier out of the D2H pipeline.
+        # Registering receive targets only requires CPU addresses, not source bytes.
+        defer_mirror = not concord_gdr and layer_frontier_order == "layer_sid_chunk"
         pack_stream = torch.cuda.Stream()
         layer_exchange_contexts: List[Dict[str, Any]] = []
         for prepared in prepared_layers:
@@ -4582,7 +4603,7 @@ def save_concord_legacy_checkpoint(
                     native,
                     prepared,
                     n,
-                    pack_stream,
+                    None if defer_mirror else pack_stream,
                     effective_max_send_sge,
                     concord_gdr,
                     exchange_chunk_bytes,
@@ -4706,6 +4727,10 @@ def save_concord_legacy_checkpoint(
                 # Ensure every rank has prepared receives before sends can start.
                 torch.distributed.barrier()
 
+        if defer_mirror:
+            for ctx in layer_exchange_contexts:
+                _stage_layer_exchange_mirror(ctx, pack_stream)
+
         def _recv_worker(peer_key: Tuple[int, int], q: queue.Queue) -> None:
             while True:
                 item = q.get()
@@ -4746,23 +4771,27 @@ def save_concord_legacy_checkpoint(
         lx_queue_setup_s = time.time() - lx_queue_setup_t0
 
         exchange_workers: List[threading.Thread] = []
+        exchange_futures = []
         lx_exchange_thread_start_t0 = time.time()
-        for peer_key, q in sorted(send_queues.items()):
-            th = threading.Thread(
-                target=_send_worker,
-                args=(peer_key, q),
-                name=f"concord-layer-send-peer{peer_key[0]}-lane{peer_key[1]}",
-            )
-            th.start()
-            exchange_workers.append(th)
-        for peer_key, q in sorted(recv_queues.items()):
-            th = threading.Thread(
-                target=_recv_worker,
-                args=(peer_key, q),
-                name=f"concord-layer-recv-peer{peer_key[0]}-lane{peer_key[1]}",
-            )
-            th.start()
-            exchange_workers.append(th)
+        exchange_pool = manager.exchange_pool(len(send_queues) + len(recv_queues))
+
+        def _start_exchange_workers():
+            for direction, worker, queues in (
+                ("send", _send_worker, send_queues), ("recv", _recv_worker, recv_queues)
+            ):
+                for peer_key, q in sorted(queues.items()):
+                    if exchange_pool is not None:
+                        exchange_futures.append(exchange_pool.submit(worker, peer_key, q))
+                    else:
+                        th = threading.Thread(
+                            target=worker, args=(peer_key, q),
+                            name=f"concord-layer-{direction}-peer{peer_key[0]}-lane{peer_key[1]}",
+                        )
+                        th.start()
+                        exchange_workers.append(th)
+
+        if exchange_pool is None:
+            _start_exchange_workers()
         lx_exchange_thread_start_s = time.time() - lx_exchange_thread_start_t0
 
         encode_errors: List[BaseException] = []
@@ -5155,6 +5184,15 @@ def save_concord_legacy_checkpoint(
 
             def _chunk_task_order(item: Tuple[Dict[str, Any], Dict[str, Any]]) -> Tuple[int, ...]:
                 ctx, task = item
+                if layer_frontier_order == "layer_sid_chunk":
+                    # Block indices follow stripe order for each source. Match the
+                    # D2H stream on both ends so a later layer cannot block an
+                    # already copied chunk at the head of this lane.
+                    return (
+                        int(task["layer_batch_id"]),
+                        int(task["sid"]),
+                        int(task["chunk_idx"]),
+                    )
                 if layer_frontier_order == "chunk_sid_layer":
                     return (
                         int(task["chunk_idx"]),
@@ -5195,9 +5233,19 @@ def save_concord_legacy_checkpoint(
             q.put(None)
         lx_queue_put_s = time.time() - lx_queue_put_t0
 
+        # Submit only complete queues so a failed producer cannot leave a pool
+        # worker blocked on get() at interpreter shutdown. Each save owns fresh
+        # queues, CUDA events and closures. Only the idle threads survive.
+        if exchange_pool is not None:
+            dispatch_start = time.time()
+            _start_exchange_workers()
+            lx_exchange_thread_start_s += time.time() - dispatch_start
+
         lx_join_t0 = time.time()
         for th in exchange_workers:
             th.join()
+        for future in exchange_futures:
+            future.result()
         lx_exchange_join_s = time.time() - lx_join_t0
         lx_encode_join_t0 = time.time()
         encode_thread.join()
