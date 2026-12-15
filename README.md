@@ -1,5 +1,9 @@
 # Concord
 
+> **[Artifact Evaluation (AE) Guide](AE/README.md)**
+>
+> Start here to access the reviewer environments, run the A800 and L20 experiments, and generate the paper figures.
+
 Fault-tolerant checkpointing for large-model training, built on [Megatron-LM](https://github.com/NVIDIA/Megatron-LM).
 
 This repository keeps Megatron's training stack and replaces the NVIDIA-facing documentation with the checkpoint / recovery work in this tree. The current schemes are:
