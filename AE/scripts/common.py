@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMES = ("gemini2", "gemini3", "basic_ec", "eccheck", "concord")
+FIG13_LAYOUTS = ((2, 2), (4, 2), (6, 2), (2, 3), (2, 4))
 PREFIXES = ("GEMINI_REPLICAS", "BASIC_EC", "ECCHECK", "CONCORD")
 
 
@@ -145,6 +146,14 @@ def cases(config):
                     key = f"{exp['id']}-{model}-{scheme}-{operation}"
                     nodes = config["parallelism"]["nodes"]
                     coding = coding_layout(scheme, nodes)
+                    if exp["figure"] == "fig13":
+                        k, m = exp.get("coding_k"), exp.get("coding_m")
+                        if (nodes != 8 or scheme != "concord" or model != "14b"
+                                or operation not in ("save", "sw", "hw1")
+                                or type(k) is not int or type(m) is not int or (k, m) not in FIG13_LAYOUTS):
+                            raise ValueError("Invalid Figure 13 coding experiment")
+                        # n is the POA group size. Only k+m columns are active in each stripe.
+                        coding.update(coding_k=k, coding_m=m, storage_multiplier=(k+m)/k)
                     case = dict(id=key, experiment=exp["id"], figure=exp["figure"], model=model,
                                        scheme=scheme, operation=operation,
                                        nodes=nodes, **coding,
@@ -191,6 +200,8 @@ def failed_nodes(case):
 
 
 def workload_id(case):
+    if case.get("figure") == "fig13":
+        return f"{case['model']}-concord-k{case['coding_k']}-m{case['coding_m']}"
     suffix = "-parity-" + case["async_parity"] if "async_parity" in case else ""
     return f"{case['model']}-{case['scheme']}{suffix}"
 
@@ -315,7 +326,8 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
         argv += ["--use-concord", "--concord-layer-exchange-encode"]
         if "async_parity" not in case or (phase in ("save", "prepare") and case["async_parity"] == "on"):
             argv.append("--concord-async-parity")
-        flags.update({"concord-n": p["nodes"], "concord-k": p["nodes"]-2, "concord-m": 2,
+        flags.update({"concord-n": p["nodes"], "concord-k": case.get("coding_k", p["nodes"]-2),
+                      "concord-m": case.get("coding_m", 2),
                       "concord-table-dir": f"{repo}/megatron/core/dist_checkpointing/strategies"})
     if phase in ("prepare", "save"):
         # Warmup, N measured saves, one disk-writing iteration, one trailing

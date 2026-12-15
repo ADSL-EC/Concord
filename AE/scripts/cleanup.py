@@ -25,7 +25,7 @@ def stop_controller(lock, results, dry_run, remaining_workers):
     proc = Path(f"/proc/{pid}")
     argv = (proc/"cmdline").read_bytes().decode(errors="replace").split("\0")
     scripts = results.parent/"scripts"
-    allowed = {scripts/name for name in ("e2e.py", "controller.py", "a800_single.py", "scalability.py")}
+    allowed = {scripts/name for name in ("e2e.py", "controller.py", "a800_single.py", "scalability.py", "coding.py")}
     if (pid in (os.getpid(), os.getppid()) or not lock.get("token")
             or lock["token"] != manifest.get("lock_token")
             or not any((proc/"cwd"/arg).resolve() in allowed for arg in argv[1:] if arg.endswith(".py"))):

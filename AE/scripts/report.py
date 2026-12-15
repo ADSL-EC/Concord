@@ -122,11 +122,40 @@ def table(path, rows, fields):
     temporary.replace(path)
 
 
+def report_coding(directory, summaries, plots):
+    layouts = {}
+    columns = ["platform", "nodes", "model", "smoke", "simulation", "coding_k", "coding_m"]
+    for row in summaries:
+        key = row["coding_k"], row["coding_m"]
+        point = layouts.setdefault(key, {k: row[k] for k in columns})
+        op = row["operation"]
+        if op+"_status" in point:
+            raise ValueError(f"Duplicate Figure 13 observation for {key} {op}")
+        point[op+"_status"] = row["status"]
+        if row["status"] == "completed":
+            point[op+"_s"] = row["mean_s"]
+    fields = columns + ["save_s", "sw_s", "hw1_s", "save_status", "sw_status", "hw1_status"]
+    table(directory/"fig13.csv", layouts.values(), fields)
+    (directory/"README.md").write_text(
+        "# Figure 13 · Concord coding parameters\n\n"
+        "Each row of `fig13.csv` gives mean times in seconds for one (k, m) layout on eight L20 nodes. "
+        "Incomplete measurements are blank. Both panels share (2, 2). "
+        "See `summary.csv` for sample counts and confidence intervals and `samples.csv` for individual cycles.\n",
+        encoding="utf-8")
+    if plots:
+        from plot import render_run
+        render_run(directory, "coding")
+
+
 def report(directory, plots=False):
     directory = repo_path(directory)
     manifest = read_json(directory/"manifest.json")
     if manifest.get("kind") == "scalability":
-        return report_scalability(directory, manifest)
+        summaries = report_scalability(directory, manifest)
+        if plots:
+            from plot import render_run
+            render_run(directory, "scale")
+        return summaries
     samples, summaries = [], []
     platform_name = manifest.get("platform", "L20")
     simulation = bool(manifest.get("simulation", False))
@@ -134,6 +163,7 @@ def report(directory, plots=False):
     cases = [finished_layerwise_case(directory, c, manifest) for c in manifest["cases"]]
     cases = [dict(c, repeats=core_repeats(directory, c, manifest)) for c in cases]
     fig16 = bool(cases) and all(c["figure"] == "fig16" for c in cases)
+    fig13 = bool(cases) and all(c["figure"] == "fig13" for c in cases)
     for c in cases:
         done = [r for r in c["repeats"] if r["status"] == "completed"]
         if len({r["repeat"] for r in done}) != len(done):
@@ -147,6 +177,8 @@ def report(directory, plots=False):
         base.update({k: c.get(k, "") for k in ("nodes", "coding_k", "coding_m", "coding_group_nodes", "replicas", "storage_multiplier", "failed_node_count")})
         base["failed_node_ids"] = ";".join(map(str, c.get("failed_node_ids", [])))
         metrics = sorted(set(PRIMARY[c["operation"]]) | {k for r in done for k in r["metrics"]})
+        if fig13:
+            metrics = ["save_ready_s" if c["operation"] == "save" else "recovery_s"]
         if fig16:
             base["async_parity"] = c["async_parity"]
             metrics = ["save_ready_s" if c["operation"] == "save" else "recovery_s", "next_iteration_s"]
@@ -155,7 +187,7 @@ def report(directory, plots=False):
                 samples.append(dict(base, repeat=r["repeat"], attempt=r["attempt"], status=r["status"], error=r.get("error", "")))
             else:
                 for metric, value in r["metrics"].items():
-                    if metric not in EXPORT_METRICS or (fig16 and metric not in metrics): continue
+                    if metric not in EXPORT_METRICS or ((fig13 or fig16) and metric not in metrics): continue
                     if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                         raise ValueError("Invalid completed measurement")
                     samples.append(dict(base, repeat=r["repeat"], attempt=r["attempt"], metric=metric, seconds=value,
@@ -173,6 +205,9 @@ def report(directory, plots=False):
         base_fields.append("async_parity")
     table(directory/"samples.csv", samples, base_fields+["repeat", "attempt", "metric", "seconds", "status", "checks", "error"])
     table(directory/"summary.csv", summaries, base_fields+["metric", "mean_s", "std_s", "ci95_low_s", "ci95_high_s", "n", "status"])
+    if fig13:
+        report_coding(directory, summaries, plots)
+        return summaries
     platform_text = "Platform: **"+platform_name+"**. "
     platform_text += ("Single-host simulation with four logical nodes; shared CPU/PCIe/NIC resources." if simulation
                       else "These are new measurements, not the original paper numbers.")

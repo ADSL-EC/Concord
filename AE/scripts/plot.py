@@ -1,9 +1,10 @@
-"""Plot the saved four-node Concord measurements without launching any workers."""
+"""Plot Concord measurements without launching any workers."""
 import argparse
 import csv
 import math
+import sys
 
-from common import ROOT, repo_path
+from common import FIG13_LAYOUTS, ROOT, repo_path
 
 
 SCHEMES = {
@@ -12,6 +13,19 @@ SCHEMES = {
     "concord": ("Concord", "#00796B"),
 }
 MODES = {"off": ("Async parity off", "#65778B"), "on": ("Async parity on", "#00796B")}
+SCALE_SERIES = {
+    "gemini2": ("Gemini", "#929292", "o"),
+    "gemini3": ("Gemini3", "#0072B2", "s"),
+    "basic_ec": ("BasicEC", "#E69F00", "^"),
+    "eccheck": ("ECCheck", "#009E73", "v"),
+    "concord": ("Concord", "#D55E00", "D"),
+}
+SCALE_PANELS = {
+    "save": ("save_ready_s", "(a) Checkpoint saving"),
+    "sw": ("recovery_s", "(b) Software-failure recovery"),
+    "hw1": ("recovery_s", "(c) Hardware-failure recovery"),
+}
+SCALE_NODES = (4, 8, 16)
 PANELS = {
     "fig09": [("save", "iteration_with_save_s", "Training iteration with save"),
               ("save", "save_ready_s", "Checkpoint saving")],
@@ -27,12 +41,26 @@ STAGES = {
 
 
 def read_rows(directory, kind, platform=None):
-    path = directory / ("summary.csv" if kind == "main" else "fig16.csv")
+    path = directory / {"main": "summary.csv", "piggyback": "fig16.csv",
+                        "scale": "summary.csv", "coding": "fig13.csv"}[kind]
     with path.open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     if not rows:
         raise ValueError(f"No observations in {path}")
     tags = {(r["platform"].lower(), r["simulation"], r["smoke"], r["nodes"]) for r in rows}
+    if kind == "scale":
+        if (platform not in (None, "l20") or len({tag[:3] for tag in tags}) != 1
+                or any(r["platform"].lower() != "l20" or r["simulation"].lower() != "false"
+                       or r["figure"] != "fig12" or r["model"] != "14b"
+                       or int(r["nodes"]) not in SCALE_NODES for r in rows)):
+            raise ValueError(f"Expected Figure 12 L20 GPT-14B results on 4, 8 or 16 nodes in {path}")
+        return rows
+    if kind == "coding":
+        if (len(tags) != 1 or platform not in (None, "l20")
+                or any(r["nodes"] != "8" or r["platform"].lower() != "l20" or r["model"] != "14b"
+                       or r["simulation"].lower() != "false" for r in rows)):
+            raise ValueError(f"Expected eight-node L20 GPT-14B results in {path}")
+        return rows
     if len(tags) != 1 or rows[0]["nodes"] != "4" or (platform and rows[0]["platform"].lower() != platform):
         raise ValueError(f"Expected one four-node platform and data mode in {path}")
     if kind == "main" and any(r["figure"] not in PANELS for r in rows):
@@ -116,6 +144,104 @@ def parity_panels(rows):
     yield "fig16", "Concord  /  Piggyback", panels, MODES
 
 
+def scale_points(rows):
+    """Select E2E means only. A missing node count must break the line."""
+    points = {}
+    for row in rows:
+        op, scheme = row["operation"], row["scheme"]
+        if op not in SCALE_PANELS or scheme not in SCALE_SERIES:
+            raise ValueError(f"Unexpected Figure 12 operation or scheme: {op}, {scheme}")
+        if row["metric"] != SCALE_PANELS[op][0]:
+            continue
+        key = op, scheme, int(row["nodes"])
+        if key in points:
+            raise ValueError(f"Duplicate Figure 12 measurement {key}")
+        result = measure(row)
+        points[key] = math.nan if isinstance(result, str) else result[0]
+    if not points:
+        raise ValueError("No Figure 12 saving or recovery metrics")
+    return points
+
+
+def render_scale(rows, output, plt):
+    points = scale_points(rows)
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.3))
+    try:
+        for ax, (op, (_, title)) in zip(axes, SCALE_PANELS.items()):
+            for scheme, (label, color, marker) in SCALE_SERIES.items():
+                values = [points.get((op, scheme, n), math.nan) for n in SCALE_NODES]
+                ax.plot(range(len(SCALE_NODES)), values, color=color, marker=marker,
+                        label=label, linewidth=1.9, markersize=7, markeredgewidth=.6,
+                        markeredgecolor="white")
+            ax.set_xticks(range(len(SCALE_NODES)), SCALE_NODES)
+            ax.set_xlim(-.22, len(SCALE_NODES)-.78)
+            ax.set_ylim(0, ax.get_ylim()[1]*1.08)
+            ax.set_xlabel("Number of nodes")
+            ax.set_ylabel("Time (s)")
+            ax.set_title(title, fontsize=11, pad=10)
+            ax.grid(axis="y", color="#DEE5EB")
+            ax.spines[["top", "right"]].set_visible(False)
+        fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center",
+                   ncol=len(SCALE_SERIES), frameon=False)
+        title = "Figure 12    /    Scalability · GPT-14B · L20"
+        if rows[0]["smoke"].lower() == "true":
+            title += " · synthetic data"
+        total = len(SCALE_PANELS) * len(SCALE_SERIES) * len(SCALE_NODES)
+        count = sum(math.isfinite(v) for v in points.values())
+        if count < total:
+            title += f" · {count}/{total} measurements available"
+        fig.suptitle(title)
+        fig.tight_layout(rect=(0, .10, 1, .95))
+        for ext in ("pdf", "png"):
+            fig.savefig(output / ("fig12."+ext), dpi=170)
+        print("PLOTTED", output / "fig12", "(pdf, png)")
+    finally:
+        plt.close(fig)
+
+
+def render_coding(rows, output, plt):
+    points = {}
+    for row in rows:
+        key = int(row["coding_k"]), int(row["coding_m"])
+        if key in points or key not in FIG13_LAYOUTS:
+            raise ValueError(f"Duplicate or unexpected coding layout {key}")
+        points[key] = row
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True)
+    try:
+        for ax, panel, title in zip(axes, ([(2,2), (4,2), (6,2)], [(2,2), (2,3), (2,4)]),
+                                    ("(a) Fixed m = 2", "(b) Fixed k = 2")):
+            for op, label, color, marker in (("save", "Saving", "#0072B2", "s"),
+                                            ("sw", "Software failure recovery", "#E69F00", "^"),
+                                            ("hw1", "Hardware failure recovery", "#D55E00", "D")):
+                values = []
+                for key in panel:
+                    row = points.get(key, {})
+                    if row.get(op+"_status") != "completed":
+                        values.append(math.nan)
+                        continue
+                    value = float(row[op+"_s"])
+                    if not math.isfinite(value) or value < 0:
+                        raise ValueError("Invalid Figure 13 timing")
+                    values.append(value)
+                ax.plot(range(3), values, color=color, marker=marker, label=label, linewidth=2)
+            ax.set_xticks(range(3), [f"k={k}" if ax is axes[0] else f"m={m}" for k, m in panel])
+            ax.set_xlim(-.25, 2.25)
+            ax.set_title(title)
+            ax.grid(axis="y", color="#DEE5EB")
+            ax.spines[["top", "right"]].set_visible(False)
+        axes[0].set_ylim(bottom=0)
+        axes[0].set_ylabel("Time (s)")
+        fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center", ncol=3, frameon=False)
+        tag = " · synthetic data" if rows[0]["smoke"].lower() == "true" else ""
+        fig.suptitle("Figure 13    /    Concord · GPT-14B · 8 L20 nodes" + tag)
+        fig.tight_layout(rect=(0, .1, 1, .95))
+        for ext in ("pdf", "png"):
+            fig.savefig(output / ("fig13."+ext), dpi=170)
+        print("PLOTTED", output / "fig13", "(pdf, png)")
+    finally:
+        plt.close(fig)
+
+
 def render(rows, kind, output):
     import matplotlib
     matplotlib.use("Agg")
@@ -129,6 +255,10 @@ def render(rows, kind, output):
     if first["smoke"].lower() == "true":
         source += "  /  synthetic data"
     output.mkdir(parents=True, exist_ok=True)
+    if kind == "scale":
+        return render_scale(rows, output, plt)
+    if kind == "coding":
+        return render_coding(rows, output, plt)
     for name, note, panels, series in (main_panels(rows) if kind == "main" else parity_panels(rows)):
         width = 0.80 / len(series)
         ncols = min(2, len(panels))
@@ -179,21 +309,45 @@ def main():
     p.add_argument("--platform", type=str.lower, choices=("a800", "l20"), required=True)
     p.add_argument("--main-dir", help="E2E run directory for a custom run ID")
     p.add_argument("--piggyback-dir", help="Piggyback run directory for a custom run ID")
-    p.add_argument("--output-dir", help="Destination (default AE/results/<platform>-figures)")
-    p.add_argument("--only", choices=("main", "piggyback"), help="Plot just one experiment")
+    p.add_argument("--scale-dir", help="L20 Figure 12 parent run directory")
+    p.add_argument("--coding-dir", help="L20 Figure 13 run directory")
+    p.add_argument("--output-dir", help="Override the destination for all selected figures")
+    p.add_argument("--only", choices=("main", "piggyback", "scale", "coding"),
+                   help="Default: E2E and Piggyback on A800, scalability and coding on L20")
     args = p.parse_args()
     root = ROOT / "AE/results"
-    paths = {"main": repo_path(args.main_dir) if args.main_dir else root / (args.platform+"-main"),
-             "piggyback": repo_path(args.piggyback_dir) if args.piggyback_dir else root / (args.platform+"-fig16")}
-    output = repo_path(args.output_dir) if args.output_dir else root / (args.platform+"-figures")
+    four_node = args.main_dir or args.piggyback_dir or args.only in ("main", "piggyback")
+    supplement = args.scale_dir or args.coding_dir or args.only in ("scale", "coding")
+    if supplement and (args.platform != "l20" or four_node):
+        p.error("Figures 12 and 13 require --platform l20 without four-node inputs")
+    output = repo_path(args.output_dir) if args.output_dir else None
+    if args.platform == "l20" and not four_node:
+        custom = {"scale": args.scale_dir, "coding": args.coding_dir}
+        paths = {"scale": root / "l20-scale", "coding": root / "l20-fig13"}
+        if any(custom.values()):
+            paths = {k: repo_path(d) for k, d in custom.items() if d}
+            if args.only and set(paths) != {args.only}:
+                p.error("--only must match the supplied L20 run directory")
+        elif not args.only:
+            # Allow plotting after either experiment without requiring the other.
+            tables = {"scale": "summary.csv", "coding": "fig13.csv"}
+            for kind, table in tables.items():
+                if not (paths[kind] / table).is_file():
+                    print("Skipping missing table", paths.pop(kind) / table, file=sys.stderr)
+            if not paths:
+                p.error("No L20 scalability or coding tables found")
+    else:
+        paths = {"main": repo_path(args.main_dir) if args.main_dir else root / (args.platform+"-main"),
+                 "piggyback": repo_path(args.piggyback_dir) if args.piggyback_dir else root / (args.platform+"-fig16")}
+        output = output or root / (args.platform+"-figures")
     try:
         runs = {k: read_rows(d, k, args.platform) for k, d in paths.items() if not args.only or k == args.only}
         for k, rows in runs.items():
-            render(rows, k, output)
+            render(rows, k, output or paths[k] / "figures")
     except ImportError as exc:
         p.error(f"{exc}. Install the packages in AE/requirements-analysis.txt")
     except FileNotFoundError as exc:
-        p.error(f"Missing {exc.filename}. Check the run directories or use --only main or --only piggyback.")
+        p.error(f"Missing {exc.filename}. Check the run directories or choose a run with --only.")
     except (ValueError, KeyError, OSError) as exc:
         p.error(str(exc))
 

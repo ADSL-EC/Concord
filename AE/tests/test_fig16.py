@@ -80,7 +80,7 @@ class Fig16Tests(unittest.TestCase):
             self.assertEqual(obs.metrics["next_iteration_s"], 1.5)
 
     def test_end_to_end_isolation_report_and_cleanup(self):
-        args, cluster, config = resolve("a800", "--mock-data")
+        args, cluster, config = resolve("a800")
         cases = [dict(c, repeats=[], status="pending") for c in common.cases(config)]
         state = dict(schema=2, status="running", config=config, cases=cases, platform="A800",
                      simulation=True, physical_nodes=1, cluster=cluster, smoke=True)

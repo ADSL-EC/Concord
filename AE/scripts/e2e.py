@@ -37,7 +37,7 @@ def parse_args(argv=None):
     p.add_argument("--models", nargs="+", help="Model filter, e.g. 2.7B or 14B")
     p.add_argument("--schemes", nargs="+", choices=("concord",) if fig16 else SCHEMES)
     p.add_argument("--repeats", type=int)
-    p.add_argument("--mock-data", action="store_true", help="Use synthetic data and label the run as a smoke test")
+    p.add_argument("--mock-data", action="store_true", help="Use synthetic inputs (already enabled in the A800 profiles)")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--keep-checkpoints", action="store_true")
     local = p.add_argument_group("A800 only")

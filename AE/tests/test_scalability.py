@@ -153,7 +153,9 @@ class ScalabilityTests(unittest.TestCase):
                 common.write_json(directory/"manifest.json", dict(platform="L20", status="completed", config=p["config"], cases=[c]))
                 children.append(dict(nodes=n, run_id=f"n{n}", run_dir=str(directory), status="completed"))
             common.write_json(root/"manifest.json", dict(kind="scalability", model=self.spec["model"], children=children))
-            rows = report.report(root)
+            with patch("plot.render_run") as render:
+                rows = report.report(root, plots=True)
+                render.assert_called_once_with(root, "scale")
             rows = [r for r in rows if r["metric"] == "save_ready_s"]
             self.assertEqual([float(r["mean_s"]) for r in rows], [7, 11, 19])
             self.assertEqual([int(r["n"]) for r in rows], [5, 5, 5])

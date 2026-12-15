@@ -10,7 +10,7 @@ from cleanup import stop_controller
 from cleanup_worker import alive, safe_path, valid_id
 from common import ROOT, inventory_path, is_local, read_json
 
-DEFAULT_RUNS = ("l20-main", "l20-fig16", "l20-scale")
+DEFAULT_RUNS = ("l20-main", "l20-fig16", "l20-scale", "l20-fig13")
 
 
 def worker_spec(directory, state):
@@ -48,7 +48,10 @@ def worker_spec(directory, state):
 def members(directory, state, inventory):
     """The scale parent owns the largest prefix, even if only n4 started."""
     if state.get("kind") != "scalability":
-        if len(inventory["nodes"]) != 4 or state["cluster"] != inventory:
+        count = 8 if state.get("config", {}).get("name") == "l20-fig13" else 4
+        if count == 8:
+            inventory = dict(inventory, nodes=inventory["nodes"][:count])
+        if len(inventory["nodes"]) != count or state["cluster"] != inventory:
             raise ValueError(f"Inventory mismatch for {directory.name}")
         return inventory, [(directory, state)]
     items, sizes = [], set()
@@ -85,7 +88,7 @@ def plan(args, results, names, stamp):
                 raise ValueError("Clean the scalability parent with --run-id " + match[1])
         state = read_json(safe_path(path, "manifest.json"))
         scale = state.get("kind") == "scalability"
-        if scale:
+        if scale or state.get("config", {}).get("name") == "l20-fig13":
             explicit = args.scale_cluster or (args.cluster if not args.all else None)
             inventory = read_json(inventory_path(explicit, "cluster16", False))
         else:

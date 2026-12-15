@@ -483,7 +483,8 @@ class E2ETests(unittest.TestCase):
                                  ("run_e2e.sh", ["--cluster", "AE/configs/cluster.example.json", "--run-id", "outside-shell", "--dry-run"]),
                                  ("run_e2e.sh", ["--platform", "a800", "--build", "--dry-run"]),
                                  ("run_e2e.sh", ["--platform", "l20", "--build", "--dry-run"]),
-                                 ("run_piggyback.sh", ["--platform", "a800", "--build", "--dry-run"]),
+                                 ("run_piggyback.sh", ["--platform", "a800", "--dry-run"]),
+                                 ("run_coding.sh", ["--build", "--dry-run"]),
                                  ("run_piggyback.sh", ["--platform", "l20", "--build", "--dry-run"]),
                                  ("run_scalability.sh", ["--build", "--dry-run"]),
                                  ("run_scalability.sh", ["--cluster", "AE/configs/cluster16.example.json", "--run-id", "outside-scale-shell", "--dry-run"]),
@@ -492,8 +493,17 @@ class E2ETests(unittest.TestCase):
                     cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
                 plan = json.loads(result.stdout)
                 self.assertFalse(plan["ssh_executed"])
+                if script == "run_coding.sh":
+                    self.assertEqual((plan["run_id"], plan["physical_nodes"]), ("l20-fig13", 8))
+                    self.assertEqual({c["figure"] for c in plan["cases"]}, {"fig13"})
+                    self.assertNotIn("--mock-data", plan["example"]["argv"])
                 if "--platform" in args:
                     platform = args[args.index("--platform")+1]
+                    if platform == "a800":
+                        self.assertTrue(plan["config"]["smoke"])
+                        for j in plan["jobs"] + plan["training_baselines"]:
+                            self.assertEqual(j["argv"].count("--mock-data"), 1)
+                            self.assertNotIn("--data-path", j["argv"])
                     if script == "run_piggyback.sh":
                         self.assertEqual(plan["run_id"], platform+"-fig16")
                         self.assertEqual(len(plan["parity_comparison"]), 4 if platform == "a800" else 12)

@@ -26,6 +26,21 @@ class A800SingleTests(unittest.TestCase):
         self.spec=common.read_json(common.ROOT/"AE/configs/e2e-a800-2p7b.json")
         self.cluster,self.config=a800_single.profiles(self.machine,self.spec,visible="GPU-a,GPU-b,GPU-c,GPU-d")
 
+    def test_a800_profiles_select_synthetic_input_for_all_jobs(self):
+        for profile in ("e2e-a800-2p7b.json", "e2e-a800-335m.json"):
+            for variant in ([], ["--fig16"]):
+                args = e2e.parse_args(["--platform", "a800", "--dry-run", "--config", "AE/configs/"+profile, *variant])
+                cluster, config = e2e.resolve(args)
+                self.assertTrue(config["smoke"])
+                for c in common.cases(config):
+                    if c["unsupported"]:
+                        continue
+                    phase = "save" if c["operation"] == "save" else "measure"
+                    j = common.job(cluster, config, c, cluster["nodes"][0], "/repo", "test", 1, phase, 17600)
+                    self.assertEqual(j["argv"].count("--mock-data"), 1)
+                    self.assertNotIn("--data-path", j["argv"])
+                    self.assertTrue(json.loads(j["env"]["AE_JOB"])["smoke"])
+
     def test_training_has_no_checkpoint_limiter_or_path(self):
         case = common.training_case("2p7b")
         jobs = [common.job(self.cluster,self.config,case,n,"/repo","train",1,"train",17600)

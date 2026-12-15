@@ -1,6 +1,6 @@
 {
   "name": "a800-single-2p7b-e2e",
-  "smoke": false,
+  "smoke": true,
   "parallelism": {
     "nodes": 4,
     "gpus_per_node": 1,
@@ -22,7 +22,7 @@
     "global_batch_size": 16,
     "precision": "fp16",
     "optimizer": "adam",
-    "mock_data": false
+    "mock_data": true
   },
   "schemes": [
     "gemini2",

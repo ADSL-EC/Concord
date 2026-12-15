@@ -1,11 +1,13 @@
 """Test saved-table plotting without a manifest, workers, or training."""
 import csv
 import importlib.util
+import math
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import common
@@ -38,7 +40,77 @@ def fixture(platform, model):
     return main, piggyback
 
 
+def scale_fixture():
+    return [dict(platform="L20", figure="fig12", model="14b", simulation="False", smoke="True",
+                 scheme=scheme, nodes=str(n), operation=op, metric=metric, status="completed",
+                 mean_s=str((i+1)*10/n + j))
+            for i, scheme in enumerate(plot.SCHEMES) for n in (16, 4, 8)
+            for j, (op, metric) in enumerate([("save", "save_ready_s"), ("sw", "recovery_s"),
+                                              ("hw1", "recovery_s"), ("save", "iteration_with_save_s")])]
+
+
 class PlotTests(unittest.TestCase):
+    def test_l20_coding_still_works_without_scale(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(plot, "ROOT", Path(tmp)), \
+                patch.object(sys, "argv", ["plot.py", "--platform", "l20"]), patch.object(plot, "render") as render:
+            run = Path(tmp)/"AE/results/l20-fig13"
+            rows = [dict(platform="L20", nodes="8", simulation="False", smoke="False",
+                         model="14b", coding_k="2", coding_m="2")]
+            write_table(run/"fig13.csv", rows)
+            plot.main()
+            render.assert_called_once_with(rows, "coding", run/"figures")
+
+    def test_scale_selects_means_and_preserves_missing_points(self):
+        rows = scale_fixture()
+        points = plot.scale_points(rows)
+        self.assertEqual(len(points), 45)
+        self.assertEqual(points["save", "gemini2", 16], 10/16)
+        self.assertEqual(points["sw", "concord", 4], 13.5)
+        self.assertEqual(points["hw1", "concord", 4], 14.5)
+        rows[0].update(status="failed", mean_s="")
+        self.assertTrue(math.isnan(plot.scale_points(rows)["save", "gemini2", 16]))
+        with self.assertRaises(ValueError):
+            plot.scale_points(rows + rows[:1])
+        with self.assertRaises(ValueError):
+            plot.scale_points([dict(rows[1], mean_s="inf")])
+
+    def test_scale_rejects_mixed_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = scale_fixture()
+            for field, value in [("platform", "A800"), ("simulation", "True"), ("nodes", "6"),
+                                 ("model", "20b"), ("figure", "fig09"), ("smoke", "False")]:
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    write_table(root/"summary.csv", rows[:-1] + [dict(rows[-1], **{field: value})])
+                    plot.read_rows(root, "scale", "l20")
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "Optional plotting dependency")
+    def test_l20_default_renders_both_from_csv(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(plot, "ROOT", Path(tmp)), \
+                patch.object(sys, "argv", ["plot.py", "--platform", "l20"]):
+            root = Path(tmp)/"AE/results"
+            scale, coding = root/"l20-scale", root/"l20-fig13"
+            write_table(scale/"summary.csv", scale_fixture())
+            write_table(coding/"fig13.csv", [
+                dict(platform="L20", nodes="8", simulation="False", smoke="True", model="14b",
+                     coding_k=k, coding_m=m, save_status="completed", save_s=k,
+                     sw_status="completed", sw_s=m, hw1_status="completed", hw1_s=k+m)
+                for k, m in common.FIG13_LAYOUTS])
+            plot.main()
+            for run, fig in [(scale, "fig12"), (coding, "fig13")]:
+                for ext in (".png", ".pdf"):
+                    self.assertGreater((run/"figures"/(fig+ext)).stat().st_size, 1000)
+
+    def test_only_scale_with_custom_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(plot, "render") as render:
+            root = Path(tmp)
+            rows = scale_fixture()
+            write_table(root/"summary.csv", rows)
+            with patch.object(sys, "argv", ["plot.py", "--platform", "l20", "--only", "scale",
+                                           "--scale-dir", tmp, "--output-dir", str(root/"out")]):
+                plot.main()
+            render.assert_called_once_with(rows, "scale", root/"out")
+
     def test_breakdown_uses_measured_e2e_and_marks_incomplete_stages(self):
         main = sum((fixture("L20", m)[0] for m in ("10b", "14b", "20b")), [])
         next(r for r in main if r["model"]=="14b" and r["metric"]=="save_net_s")["n"] = "4"
