@@ -149,6 +149,11 @@ def cases(config):
                                        scheme=scheme, operation=operation,
                                        nodes=nodes, **coding,
                                        unsupported=(scheme == "gemini2" and operation == "hw2"))
+                    if exp["figure"] == "fig16":
+                        mode = exp.get("async_parity")
+                        if mode not in ("off", "on") or scheme != "concord" or operation not in ("save", "hw1"):
+                            raise ValueError("Invalid Figure 16 parity comparison")
+                        case["async_parity"] = mode
                     case["failed_node_ids"] = failed_nodes(case)
                     case["failed_node_count"] = len(case["failed_node_ids"])
                     result.append(case)
@@ -170,6 +175,8 @@ def coding_layout(scheme, nodes):
 
 
 def failed_nodes(case):
+    if case["operation"] == "train":
+        return []
     # Match the baseline's physical-node rig layout; ECCHECK derives these roles
     # internally and rejects mismatched explicit rank lists.
     if case["scheme"] == "eccheck":
@@ -183,30 +190,44 @@ def failed_nodes(case):
     return {"save": [], "sw": [0], "hw1": [0], "hw2": [0, 1]}[case["operation"]]
 
 
+def workload_id(case):
+    suffix = "-parity-" + case["async_parity"] if "async_parity" in case else ""
+    return f"{case['model']}-{case['scheme']}{suffix}"
+
+
 def workload_groups(selected):
     """One saved checkpoint per model/system, shared by all selected operations."""
     groups = {}
     for case in selected:
         if case["unsupported"]: continue
-        key = f"{case['model']}-{case['scheme']}"
+        key = workload_id(case)
         groups.setdefault(key, dict(id=key, model=case["model"], scheme=case["scheme"], cases=[]))["cases"].append(case)
     return list(groups.values())
+
+
+def training_case(model):
+    return dict(id="train-"+model, model=model, scheme="baseline", operation="train")
 
 
 def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt="first", checkpoint=None):
     """Build argv directly; never append overrides to legacy shell defaults."""
     p, t = config["parallelism"], config["training"]
     model, scheme = config["models"][case["model"]], case["scheme"]
-    if is_local(cluster):
+    training = phase == "train"
+    if phase not in ("train", "save", "prepare", "measure") or training != (case["operation"] == "train"):
+        raise ValueError("Unknown AE phase: " + phase)
+    if is_local(cluster) and training:
+        port += 128 * len(SCHEMES)
+    elif is_local(cluster):
         # Separate consecutive A800 jobs and their native RDMA control ports.
         # Keep the offsets stable even when the run selects a subset of cases.
         stage = "save" if phase == "prepare" else case["operation"]
         port += 128 * SCHEMES.index(scheme) + 24 * ("save", "sw", "hw1", "hw2").index(stage)
     leaf = f"repeat-{repeat:02d}-{attempt}"
-    checkpoint = checkpoint or f"{cluster['checkpoint_root']}/{run_id}/{case['id']}/{leaf}"
+    if not training:
+        checkpoint = checkpoint or f"{cluster['checkpoint_root']}/{run_id}/{case['id']}/{leaf}"
     output = f"{repo}/AE/results/{run_id}/{case['id']}/{leaf}/{phase}/node{node['id']}"
     failed = [i * p["gpus_per_node"] + g for i in failed_nodes(case) for g in range(p["gpus_per_node"])]
-    if phase not in ("save", "prepare", "measure"): raise ValueError("Unknown AE phase: " + phase)
     warmup = config["sampling"]["warmup_iterations"]
     measured = config["sampling"]["measured_repeats"]
     # Runtime history belongs in the controller manifest, not the SSH/torchrun
@@ -249,7 +270,7 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
             environment[prefix+"_BASE_IP"] = "127.0.0.1"
             for rank in range(p["nodes"]): environment[f"{prefix}_RANK_IP_{rank}"] = ""
     limiter = cluster.get("nic_limiter", {})
-    if limiter.get("enabled"):
+    if limiter.get("enabled") and not training:
         import os
         session = digest([run_id, case["id"], phase, attempt])[:24]
         environment.update(LD_PRELOAD=limiter["library"]+(":"+os.environ["LD_PRELOAD"] if os.environ.get("LD_PRELOAD") else ""),
@@ -270,7 +291,7 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
         "log-interval": 1, "eval-iters": 0, "num-workers": 0, "ckpt-format": "torch",
         "distributed-backend": "nccl", "distributed-timeout-minutes": 10,
         "seed": 1234}
-    argv += ["--use-mcore-models", "--use-rdma", "--"+t["precision"],
+    argv += ["--use-mcore-models", "--"+t["precision"],
              "--no-async-tensor-model-parallel-allreduce", "--no-scatter-gather-tensors-in-pipeline"]
     if p["tp"] > 1: argv.append("--sequence-parallel")
     if t["precision"] == "fp16":
@@ -279,7 +300,11 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
         argv.append("--mock-data")
     else:
         argv += ["--data-path", cluster["data"]["preprocessed_prefix"], "--split", "100,0,0"]
-    if scheme.startswith("gemini"):
+    if not training:
+        argv.append("--use-rdma")
+    if training:
+        flags["train-iters"] = warmup + measured
+    elif scheme.startswith("gemini"):
         argv += ["--use-gemini-replicas", "--use-gemini-replicas-optimized"]
         flags.update({"gemini-replicas-num": 2 if scheme == "gemini2" else 3, "gemini-replicas-group-size": 4})
     elif scheme == "basic_ec":
@@ -287,7 +312,9 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
     elif scheme == "eccheck":
         argv += ["--use-eccheck", "--eccheck-pin-memory"]; flags["eccheck-rig-remap-offset"] = 0
     else:
-        argv += ["--use-concord", "--concord-layer-exchange-encode", "--concord-async-parity"]
+        argv += ["--use-concord", "--concord-layer-exchange-encode"]
+        if "async_parity" not in case or (phase in ("save", "prepare") and case["async_parity"] == "on"):
+            argv.append("--concord-async-parity")
         flags.update({"concord-n": p["nodes"], "concord-k": p["nodes"]-2, "concord-m": 2,
                       "concord-table-dir": f"{repo}/megatron/core/dist_checkpointing/strategies"})
     if phase in ("prepare", "save"):
@@ -296,7 +323,7 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
         flags.update({"train-iters": warmup + measured + 2 if phase == "save" else 2,
                       "save": checkpoint, "save-interval": 1})
         argv.append("--ec-checkpoint-write-only-penultimate-iter")
-    else:
+    elif phase == "measure":
         # The persisted save iteration is warmup+N+1. Keep the dataset long
         # enough for its consumed samples plus warmup and N recovery cycles.
         # Native exit-after-forward still stops immediately after cycle N.
@@ -311,7 +338,9 @@ def job(cluster, config, case, node, repo, run_id, repeat, phase, port, attempt=
         if case["operation"] == "sw":
             argv.append("--ft-inprocess-recovery-software-failure")
         if scheme == "concord" and case["operation"] != "sw":
-            argv += ["--concord-async-recovery-forward", "--concord-recovery-async-parity", "--concord-recovery-only-teardown"]
+            argv += ["--concord-async-recovery-forward", "--concord-recovery-only-teardown"]
+            if case.get("async_parity", "on") == "on":
+                argv.append("--concord-recovery-async-parity")
             flags["concord-recovery-safe-point"] = "optimizer_step"
         if case["operation"] == "hw2":
             if scheme == "eccheck": argv.append("--use-eccheck-two-failures")

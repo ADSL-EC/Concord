@@ -1,5 +1,6 @@
 """Core checkpoint windows shared by live observation and offline CSV replay."""
 import math
+import statistics
 
 PROTOCOL = "core-pipeline-v1"
 EXPORT_METRICS = {
@@ -13,6 +14,35 @@ def seconds(value):
     if not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
         raise ValueError("Invalid core-stage timing")
     return float(value)
+
+
+def needs_training(case):
+    return not case.get("unsupported") and (case.get("figure"), case["operation"]) in (
+        ("fig09", "save"), ("fig11", "hw2"))
+
+
+def training_mean(baseline, count):
+    samples = baseline.get("samples_s", [])
+    if baseline.get("status") != "completed" or len(samples) != count or not samples:
+        raise ValueError("Incomplete standalone training baseline")
+    if any(seconds(t) <= 0 for t in samples):
+        raise ValueError("Invalid standalone training duration")
+    return statistics.mean(samples)
+
+
+def apply_training_mean(case, metrics, manifest):
+    # Old runs retain their observed timings. Never mix those into a new run.
+    if not needs_training(case):
+        return metrics
+    if "training_baselines" not in manifest:
+        if case["operation"] == "hw2" and "wasted_time_s" not in metrics:
+            return dict(metrics, wasted_time_s=metrics["recovery_s"] + metrics["next_iteration_s"])
+        return metrics
+    baseline = manifest["training_baselines"].get(case["model"], {})
+    mean = training_mean(baseline, manifest["config"]["sampling"]["measured_repeats"])
+    if case["operation"] == "save":
+        return dict(metrics, iteration_with_save_s=mean + seconds(metrics["save_ready_s"]))
+    return dict(metrics, wasted_time_s=mean + seconds(metrics["recovery_s"]))
 
 
 def save_metrics(values):

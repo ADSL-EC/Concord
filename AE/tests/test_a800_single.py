@@ -26,6 +26,16 @@ class A800SingleTests(unittest.TestCase):
         self.spec=common.read_json(common.ROOT/"AE/configs/e2e-a800-2p7b.json")
         self.cluster,self.config=a800_single.profiles(self.machine,self.spec,visible="GPU-a,GPU-b,GPU-c,GPU-d")
 
+    def test_training_has_no_checkpoint_limiter_or_path(self):
+        case = common.training_case("2p7b")
+        jobs = [common.job(self.cluster,self.config,case,n,"/repo","train",1,"train",17600)
+                for n in self.cluster["nodes"]]
+        for j in jobs:
+            self.assertIsNone(j["checkpoint"])
+            self.assertNotIn("NIC_PARTITION_SESSION", j["env"])
+            self.assertNotIn("LD_PRELOAD", j["env"])
+            self.assertEqual(j["argv"][j["argv"].index("--train-iters")+1], "7")
+
     def test_external_limiter_uses_one_shared_session_for_four_agents(self):
         case=common.cases(self.config)[0]
         jobs=[common.job(self.cluster,self.config,case,n,"/repo","limit-test",1,"save",17600,"attempt") for n in self.cluster["nodes"]]
@@ -206,6 +216,7 @@ class A800SingleTests(unittest.TestCase):
             result=subprocess.run(command,cwd=tmp,text=True,capture_output=True,encoding='utf-8',check=True)
             plan=json.loads(result.stdout)
             self.assertEqual(plan["config"]["models"],self.spec["models"])
+            self.assertEqual([b["model"] for b in plan["training_baselines"]], ["2p7b"])
             self.assertEqual({c["model"] for c in plan["cases"]},{"2p7b"})
             self.assertEqual(plan["config"]["sampling"],dict(measured_repeats=5,warmup_iterations=2))
             self.assertEqual(len(plan['jobs']),4)

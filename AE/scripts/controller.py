@@ -5,6 +5,7 @@ import concurrent.futures
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -15,7 +16,9 @@ import tarfile
 import time
 import uuid
 
-from common import ROOT, SCHEMES, cases, digest, is_local, job, physical_workers, read_json, repo_path, select, validate, workload_groups, write_json
+from common import (ROOT, SCHEMES, cases, digest, is_local, job, physical_workers, read_json,
+                    repo_path, select, training_case, validate, workload_groups, write_json)
+from timing import apply_training_mean, needs_training, training_mean
 
 
 def snapshot():
@@ -42,7 +45,8 @@ def snapshot():
 
 
 def remote(cluster, node, action, stdin=None):
-    worker = (ROOT / "AE/scripts/node.py").read_text(encoding="utf-8")
+    script = "cleanup_worker.py" if action["action"] == "cleanup_run" else "node.py"
+    worker = (ROOT / "AE/scripts" / script).read_text(encoding="utf-8")
     payload = base64.b64encode(json.dumps(action).encode()).decode()
     command = shlex.join([cluster["python"], "-c", worker, payload])
     if is_local(cluster):
@@ -142,24 +146,30 @@ def build(args):
 def aggregate(records, world, case, repeat):
     if len(records) != world or {r["rank"] for r in records} != set(range(world)):
         raise ValueError("Missing or duplicate rank results")
+    phase = {"train": "train", "save": "save"}.get(case["operation"], "measure")
     if any(r["status"] != "completed" or r["case"] != case["id"] or r["repeat"] != repeat
-           or r["world"] != world or r["phase"] not in ("save", "measure") for r in records):
+           or r["world"] != world or r["phase"] != phase for r in records):
         raise ValueError("Invalid rank status or case identity")
-    required = ["save_ready_s", "iteration_with_save_s"] if case["operation"] == "save" else ["next_iteration_s", "recovery_s"]
+    required = {"train": ["training_s"], "save": ["save_ready_s", "iteration_with_save_s"],
+                "measure": ["next_iteration_s", "recovery_s"]}[phase]
+    fig16 = case.get("figure") == "fig16"
+    affected_metrics = {"recovery_s", "recovery_to_first_layer_s"}
+    if fig16 and case["operation"] == "hw1":
+        affected_metrics.add("next_iteration_s")
+    if fig16 and case["operation"] == "save":
+        required.append("next_iteration_s")
     result = {}
     for metric in sorted({k for r in records for k in r["metrics"]}):
         owners = [r for r in records if metric in r["metrics"] and r["metrics"][metric] is not None
-                  and (metric not in ("recovery_s", "recovery_to_first_layer_s") or r["affected"])]
+                  and (metric not in affected_metrics or r["affected"])]
         values = [r["metrics"][metric] for r in owners]
         import math
         if any(not isinstance(v, (float, int)) or not math.isfinite(v) or v < 0 for v in values): raise ValueError("Invalid timing value")
         if values: result[metric] = max(values)
     for metric in required:
-        affected_only = metric == "recovery_s"
+        affected_only = metric in affected_metrics
         owners = [r for r in records if not affected_only or r["affected"]]
-        if not owners or any(metric not in r["metrics"] for r in owners): raise ValueError("Missing metric: " + metric)
-    if case["operation"] != "save":
-        result["wasted_time_s"] = result["recovery_s"] + result["next_iteration_s"]
+        if not owners or any(r["metrics"].get(metric) is None for r in owners): raise ValueError("Missing metric: " + metric)
     return result
 
 
@@ -176,11 +186,25 @@ def aggregate_cycles(records, world, case, count):
             for i in range(1, count+1)]
 
 
+def controller_host():
+    return dict(host=os.uname().nodename, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                namespace=os.readlink("/proc/self/ns/pid"))
+
+
+def mark_running(directory, state, token):
+    state.update(status="running", lock_token=token)
+    if sys.platform.startswith("linux"):
+        state["controller"] = dict(**controller_host(), pid=os.getpid(),
+                                   start_ticks=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+    write_json(directory/"manifest.json", state)
+
+
 def acquire(cluster, token, run):
     acquired = []
     try:
         for n in physical_workers(cluster):
-            remote(cluster, n, dict(action="lock", root=cluster["repository"], token=token, run=run))
+            remote(cluster, n, dict(action="lock", root=cluster["repository"], token=token, run=run,
+                                    local_controller=is_local(cluster)))
             acquired.append(n)
     except BaseException:
         release(cluster, token, acquired)
@@ -189,7 +213,8 @@ def acquire(cluster, token, run):
 
 def release(cluster, token, nodes=None):
     for n in physical_workers(cluster) if nodes is None else nodes:
-        try: remote(cluster, n, dict(action="lock", root=cluster["repository"], token=token, release=True))
+        try: remote(cluster, n, dict(action="lock", root=cluster["repository"], token=token, release=True,
+                                     local_controller=is_local(cluster)))
         except Exception as exc: print("LOCK_RELEASE_WARNING", str(exc), file=sys.stderr)
 
 
@@ -197,6 +222,15 @@ def execute_phase(cluster, payloads, directory):
     directory.mkdir(parents=True, exist_ok=True)
     write_json(directory / "jobs.json", payloads)
     errors = []
+
+    def cancel_phase():
+        # A serial SSH stop on 16 workers can exceed the cleanup timeout.
+        try:
+            parallel(cluster, {n["id"]: dict(action="stop", output=payloads[str(n["id"])]["output"])
+                               for n in cluster["nodes"]})
+        except Exception as exc:
+            print("STOP_WARNING", exc, file=sys.stderr)
+
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(cluster["nodes"]))
     try:
         futures = {pool.submit(remote, cluster, n, dict(payloads[str(n["id"])], action="execute")): n for n in cluster["nodes"]}
@@ -204,13 +238,9 @@ def execute_phase(cluster, payloads, directory):
             try: f.result()
             except Exception as exc:
                 errors.append(str(exc))
-                for n in cluster["nodes"]:
-                    try: remote(cluster, n, dict(action="stop", output=payloads[str(n["id"])]["output"]))
-                    except Exception: pass
+                cancel_phase()
     except BaseException:
-        for n in cluster["nodes"]:
-            try: remote(cluster, n, dict(action="stop", output=payloads[str(n["id"])]["output"]))
-            except Exception: pass
+        cancel_phase()
         raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
@@ -261,12 +291,54 @@ def execution_plan(config, selected):
     return plans
 
 
+def baseline_models(selected):
+    return list(dict.fromkeys(c["model"] for c in selected if needs_training(c)))
+
+
 def execute_workloads(state, args, cluster, config, built, source, directory):
     count = config["sampling"]["measured_repeats"]
     world = config["parallelism"]["nodes"]*config["parallelism"]["gpus_per_node"]
     state.setdefault("workloads", {})
+    models = baseline_models(state["cases"])
+    if models:
+        baselines = state.setdefault("training_baselines", {m: dict(status="pending") for m in models})
+
+    def execute(case, phase, key, workload):
+        attempt = uuid.uuid4().hex[:8]
+        raw = directory/"raw"/key/f"{phase}-{case['operation']}-{attempt}"
+        payloads = {str(n["id"]): dict(job(cluster, config, case, n, built["repositories"][str(n["id"])],
+            args.run_id, 1, phase, cluster.get("master_port_base", 26000), attempt,
+            checkpoint=workload.get("checkpoint")), source_digest=source["digest"]) for n in cluster["nodes"]}
+        state["active_jobs"] = payloads
+        workload["status"] = "running" if phase == "train" else phase+"-"+case["operation"]
+        write_json(directory/"manifest.json", state)
+        print("POINT_START", case["id"], phase, "cycles=", count if phase != "prepare" else 0, flush=True)
+        records = execute_phase(cluster, payloads, raw)
+        return records, raw, attempt
+
     for case in state["cases"]:
         if case["unsupported"]: case["status"] = "unsupported"
+    for model in models:
+        baseline = baselines[model]
+        if baseline["status"] == "completed":
+            training_mean(baseline, count)
+            continue
+        case = training_case(model)
+        baseline.clear()
+        try:
+            records, raw, attempt = execute(case, "train", case["id"], baseline)
+            samples = aggregate_cycles(records, world, case, count)
+            baseline.update(status="completed", directory=str(raw), attempt=attempt,
+                            samples_s=[s["training_s"] for s in samples])
+            baseline["mean_s"] = training_mean(baseline, count)
+            write_json(directory/"manifest.json", state)
+            print("TRAINING_COMPLETE", model, "mean_s=", baseline["mean_s"], flush=True)
+        except BaseException as exc:
+            baseline.update(status="failed", error=str(exc))
+            state["status"] = "failed"
+            write_json(directory/"manifest.json", state)
+            raise
+
     for group in workload_groups(state["cases"]):
         group_cases = group["cases"]
         if all(c["status"] == "completed" for c in group_cases):
@@ -280,20 +352,8 @@ def execute_workloads(state, args, cluster, config, built, source, directory):
             continue
         workload = state["workloads"].setdefault(group["id"], dict(status="pending", checkpoint_ready=False))
 
-        def execute(case, phase):
-            attempt = uuid.uuid4().hex[:8]
-            raw = directory/"raw"/group["id"]/f"{phase}-{case['operation']}-{attempt}"
-            payloads = {str(n["id"]): dict(job(cluster, config, case, n, built["repositories"][str(n["id"])],
-                args.run_id, 1, phase, cluster.get("master_port_base", 26000), attempt,
-                checkpoint=workload["checkpoint"]), source_digest=source["digest"]) for n in cluster["nodes"]}
-            state["active_jobs"] = payloads
-            workload["status"] = phase+"-"+case["operation"]
-            write_json(directory/"manifest.json", state)
-            print("POINT_START", case["id"], phase, "cycles=", count if phase != "prepare" else 0, flush=True)
-            records = execute_phase(cluster, payloads, raw)
-            return records, raw, attempt
-
         def store(case, values, raw, attempt):
+            values = [apply_training_mean(case, metrics, state) for metrics in values]
             case["repeats"] = [dict(repeat=i, attempt=attempt, status="completed", directory=str(raw),
                                     metrics=metrics, checks="native-training-and-optimizer-step")
                                for i, metrics in enumerate(values, 1)]
@@ -315,7 +375,7 @@ def execute_workloads(state, args, cluster, config, built, source, directory):
                 workload["checkpoint"] = f"{cluster['checkpoint_root']}/{args.run_id}/{group['id']}/generation-{uuid.uuid4().hex[:8]}"
                 phase = "save" if pending_saves else "prepare"
                 if pending_saves: active["status"] = "running"
-                records, raw, attempt = execute(active, phase)
+                records, raw, attempt = execute(active, phase, group["id"], workload)
                 if phase == "save":
                     values = aggregate_cycles(records, world, active, count)
                     workload.update(checkpoint_ready=True, status="checkpoint-ready")
@@ -329,7 +389,7 @@ def execute_workloads(state, args, cluster, config, built, source, directory):
                 if case["operation"] == "save" or case["status"] == "completed": continue
                 active = case
                 case["status"] = "running"
-                records, raw, attempt = execute(case, "measure")
+                records, raw, attempt = execute(case, "measure", group["id"], workload)
                 store(case, aggregate_cycles(records, world, case, count), raw, attempt)
             if not args.keep_checkpoints:
                 parallel(cluster, {n["id"]: dict(action="cleanup", checkpoint_root=cluster["checkpoint_root"],
@@ -363,8 +423,21 @@ def preview(cluster, config, run_id):
                 logical_nodes=len(cluster["nodes"]), source_digest=source["digest"], cases=selected,
                 measured_repeats=config["sampling"]["measured_repeats"], workflow=execution_plan(config, selected),
                 ssh_executed=False, gpu_executed=False, example=jobs[0] if jobs else None)
+    plan["training_baselines"] = [dict(model=m, **config["sampling"],
+        argv=job(cluster, config, training_case(m), cluster["nodes"][0], repo, run_id,
+                 1, "train", cluster.get("master_port_base", 26000))["argv"]) for m in baseline_models(selected)]
     if is_local(cluster):
         plan.update(cluster=cluster, config=config, jobs=jobs)
+    if selected and selected[0]["figure"] == "fig16":
+        plan["parity_comparison"] = []
+        for c in selected:
+            phase = "save" if c["operation"] == "save" else "measure"
+            command = job(cluster, config, c, cluster["nodes"][0], repo, run_id, 1, phase,
+                          cluster.get("master_port_base", 26000))
+            flags = [f for f in command["argv"] if f.startswith("--concord-async")
+                     or f == "--concord-recovery-async-parity"]
+            plan["parity_comparison"].append(dict(id=c["id"], async_parity=c["async_parity"],
+                                                   operation=c["operation"], flags=flags))
     print(json.dumps(plan, indent=2))
 
 
@@ -398,9 +471,8 @@ def run(args):
     inherited_lock = getattr(args, "lock_token", None)
     token = inherited_lock or uuid.uuid4().hex
     if not inherited_lock: acquire(cluster, token, args.run_id)
-    state["lock_token"] = token
-    state["status"] = "running"
     try:
+        mark_running(directory, state, token)
         parallel(cluster, {n["id"]: dict(action="verify", repository=built["repositories"][str(n["id"])],
             source_digest=source["digest"], environment=built["workers"][str(n["id"])]["environment"], timeout=600) for n in cluster["nodes"]})
         execute_workloads(state, args, cluster, config, built, source, directory)
@@ -427,6 +499,8 @@ def status(args):
             else: print(child["nodes"], child["status"])
         return
     print("Run:", args.run_dir, "Status:", state.get("status"), "Platform:", state["platform"])
+    for model, baseline in state.get("training_baselines", {}).items():
+        print("train-"+model, baseline["status"], "mean_s=", baseline.get("mean_s", "-"))
     for c in state["cases"]:
         done = sum(r["status"] == "completed" for r in c["repeats"])
         print(c["id"], c["status"], f"{done}/{state['config']['sampling']['measured_repeats']}")

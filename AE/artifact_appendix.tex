@@ -3,12 +3,10 @@
 
 \subsection*{Abstract}
 
-This artifact contains the implementation of Concord in
-Megatron-LM and the implementations of four comparison
-schemes: Gemini, Gemini3, BasicEC, and ECCheck.
-The evaluation package is designed to automate the
-compilation, execution, validation, and analysis of
-distributed in-memory checkpointing experiments.
+This artifact compares Concord with Gemini2, Gemini3,
+BasicEC, and ECCheck in Megatron-LM. It automates
+compilation, measurement, and plotting for distributed
+in-memory checkpointing.
 
 \subsection*{Scope}
 
@@ -18,7 +16,7 @@ the five schemes using the metrics in Figures~9--11:
 saving and iteration time, recovery time after a
 software failure or the loss of one or two nodes,
 and wasted time after two-node failures.
-Gemini uses two replicas, so we exclude it from
+Gemini2 uses two replicas, so we exclude it from
 the two-node recovery experiment.
 
 The L20 experiments use four servers for GPT-10B,
@@ -26,6 +24,8 @@ GPT-14B, and GPT-20B (Figures~9--10) and for two-node
 recovery with GPT-14B (Figure~11). We evaluate GPT-14B
 on 4, 8, and 16 servers for Figure~12. Figure~15(a,b)
 reuses the saving and single-node recovery runs.
+Figure~16 compares Concord with asynchronous parity
+disabled and enabled on both platforms.
 
 Both setups use in-process fault injection. Recovery
 time excludes failure detection, process restart, and
@@ -35,27 +35,9 @@ configuration.
 
 \subsection*{Contents}
 
-The artifact includes the following components:
-
-\begin{itemize}
-    \item \texttt{megatron/}: Concord and baseline
-    implementations, including their integration with
-    the training and checkpointing paths.
-
-    \item \texttt{AE/configs/}: cluster descriptions,
-    model configurations, and E2E experiment settings.
-
-    \item \texttt{AE/build.sh}: the planned entry point
-    for dependency checks and compilation on all workers.
-
-    \item \texttt{AE/run\_e2e.sh}: the planned entry point
-    for launching the main experiments and collecting
-    their measurements.
-
-    \item \texttt{AE/AE\_INSTRUCTION.md}: detailed
-    instructions for hardware access, environment
-    preparation, execution, and result interpretation.
-\end{itemize}
+The implementations are in \path{megatron/}.
+The \path{AE/} directory contains the experiment scripts,
+configuration files, and instructions for both platforms.
 
 \subsection*{Hosting}
 
@@ -67,19 +49,11 @@ The artifact will be available at
 
 \paragraph{Hardware dependencies.}
 
-The main reference configuration consists of four
-servers, each equipped with eight NVIDIA A800-80GB GPUs
-and approximately 1~TB of host memory, connected through
-an aggregate 800~Gbps RDMA network.
-
-An NVIDIA L20 cluster may be used with a separate
-machine configuration. Its GPU capacity, intra-node
-interconnects, and RDMA network characteristics must be
-recorded, and its results must be distinguished from
-those obtained on the A800 reference platform.
-Sufficient host memory is required for checkpoint data,
-parity blocks, temporary buffers, and the training
-runtime.
+The single-host experiment uses four A800 GPUs and two
+InfiniBand adapters. An external limiter caps checkpoint
+traffic at 80~Gbps per logical node in each direction.
+The multi-node experiments use eight L20 GPUs per
+server and eRDMA connectivity between servers.
 
 \paragraph{Software dependencies.}
 
@@ -94,46 +68,55 @@ Boost, and RDMA userspace libraries and provider drivers.
 Additional Python dependencies include NumPy, packaging,
 einops, netifaces, and the packages required by the
 selected tokenizer and training entry point.
-The experiments also require the GPT-2 tokenizer files
-and the configured preprocessed WikiText-en dataset.
+Both data modes require the GPT-2 vocabulary and merge
+files. The A800 demonstration uses synthetic input.
+The L20 runs use indexed WikiText-en. Plotting requires
+Matplotlib.
 
 \subsection*{Evaluation Setup}
 
-\paragraph{Main experiment on A800.}
-Use one server with four A800 GPUs and two InfiniBand
-adapters. Follow \path{AE/A800_SINGLE.md} to configure
-the host and limit each logical node to 80~Gbps in
-each direction. From the repository root, build and
-run the main experiment.
+\paragraph{A800 experiments.}
+Follow \path{AE/A800_SINGLE.md} for host setup.
+In the prepared container, run the following commands
+in order. Wait for \texttt{RUN\_COMPLETE} after each
+experiment before starting the next command.
 
-\begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
-bash AE/run_e2e.sh --platform a800 --build
+\begin{Verbatim}[breaklines=true, fontfamily=cmtt, fontsize=\scriptsize]
+cd /workspace/Megatron-LM
+bash AE/run_e2e.sh --platform a800 --build --mock-data
+bash AE/run_piggyback.sh --platform a800 --mock-data
+bash AE/plot.sh --platform a800
 \end{Verbatim}
+
+E2E compiles the native modules, measures training
+alone, and runs 19 saving and recovery cases.
+Piggyback reuses the build and measures Concord saving
+and single-node recovery with asynchronous parity
+off and on.
 
 \paragraph{Multi-node experiments on L20.}
 Follow \path{AE/AE_INSTRUCTION.md} to configure the
-workers. Use the same launcher for four-node experiments.
-The second command runs the scalability experiment
-on 4, 8, and 16 L20 servers.
+workers. From the repository root, run the same three
+scripts with \texttt{--platform l20} and omit
+\texttt{--mock-data}. Run the Figure~12 experiment separately.
 
 \begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
-bash AE/run_e2e.sh --platform l20 --build
 bash AE/run_scalability.sh --build
 \end{Verbatim}
 
 \paragraph{Results.}
 Each case has five measured repetitions after warm-up.
-Recovery runs reuse the saved checkpoint.
-Under \path{AE/results/}, open \path{a800-main/},
-\path{l20-main/}, or \path{l20-scale/} for the
-corresponding experiment. Each directory contains
-\path{summary.csv} for averages, \path{samples.csv}
-for individual measurements, and \path{breakdown.csv}
-for stage timings.
+Under \path{AE/results/}, open \path{a800-main/summary.csv}
+for E2E means and \path{a800-fig16/fig16.csv} for the
+paired Piggyback results. Each directory also contains
+\path{samples.csv} for individual measurements.
 
-To regenerate the main A800 tables, run
+E2E records each model's mean training time in
+\path{training_baseline.csv}. Adding this mean to saving
+time gives iteration time (Figure~9). Adding it to
+two-node recovery time gives wasted time (Figure~11).
+Figure~16 measures the actual next iteration.
 
-\begin{Verbatim}[breaklines=true, fontsize=\footnotesize]
-bash AE/report.sh \
-  --run-dir AE/results/a800-main
-\end{Verbatim}
+Open \path{AE/results/a800-figures/} for PDF and PNG
+versions of Figures~9--11, 15(a,b), and 16. L20 results
+use the \texttt{l20-} prefix.

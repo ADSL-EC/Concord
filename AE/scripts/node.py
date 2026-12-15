@@ -282,15 +282,34 @@ def limiter_cleanup(payload):
 
 
 def lock(payload):
+    import fcntl
     root = Path(payload["root"])
     root.mkdir(parents=True, exist_ok=True)
+    # A800 cleanup already holds this directory flock while waiting for
+    # the local controller to release its token and exit.
+    if payload.get("local_controller"):
+        return update_lock(payload, root)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        update_lock(payload, root)
+    finally:
+        os.close(fd)
+
+
+def update_lock(payload, root):
     path = root / ".ae-cluster-lock.json"
     if payload.get("release"):
         if path.is_file() and json.loads(path.read_text())["token"] == payload["token"]:
             path.unlink()
     else:
+        record = dict(token=payload["token"], run=payload["run"], created=time.time())
+        if payload.get("local_controller"):
+            # In local mode this helper is a direct child of the controller.
+            record["pid"] = os.getppid()
+            record["start_ticks"] = Path(f"/proc/{record['pid']}/stat").read_text().rsplit(")", 1)[1].split()[19]
         with path.open("x") as f:
-            json.dump(dict(token=payload["token"], run=payload["run"], created=time.time()), f)
+            json.dump(record, f)
     respond({"lock": str(path), "released": bool(payload.get("release"))})
 
 

@@ -3,15 +3,21 @@
 Run the 2.7B model on four A800 GPUs. Each GPU represents one logical node.
 The default matrix covers Save, SW, HW1, and HW2 for five schemes. Gemini2
 does not support HW2, leaving 19 cases with five samples each.
+The run starts with one training-only job for all five schemes. It warms up for
+two iterations and averages the next five.
+
+Reviewers can [connect to the prepared container](AE_INSTRUCTION.md#reviewer-access)
+using the private key we will provide in a **HotCRP** comment, then skip to [Run](#run).
 
 ## Configure the host
 
-Use the [training dependencies](AE_INSTRUCTION.md#software-environment) with
-two active InfiniBand adapters on the same fabric. Run inside a GPU allocation.
-The example uses 128 logical CPUs and local NVMe for the temporary checkpoint.
-The reference full sweep reserved 704 GiB of host memory.
-On hucc the launcher selects the installed HPC-X UCX and UCC libraries
-and defaults to two parallel build jobs.
+Run directly in the training environment on a dedicated A800 server.
+The server needs the [training dependencies](AE_INSTRUCTION.md#software-environment)
+and two active InfiniBand adapters on the same fabric. The example uses
+128 logical CPUs and local NVMe for the temporary checkpoint.
+
+If the host is already configured, skip to [Run](#run). Otherwise, create
+the local inventory from the repository root.
 
 ```bash
 cp AE/configs/a800-single.example.json AE/configs/a800-single.local.json
@@ -21,28 +27,39 @@ Edit the local copy before running.
 
 - Set the Python, repository, checkpoint, GPT-2 vocabulary and merge paths.
   Use a dedicated checkpoint directory with enough space for one generation.
-- Set `rdma_hcas` and `cpu_sets_by_rank` for your topology. Ranks 0–1 use
+- Set `gpu_ordinals`, `rdma_hcas` and `cpu_sets_by_rank` for your topology.
+  The default selects the first four visible GPUs. Ranks 0–1 use
   the first adapter and 2–3 use the second. The example pairs 16 cores and
-  their SMT siblings per rank. For a smaller allocation, omit
+  their SMT siblings per rank. On a smaller host, omit
   `cpu_sets_by_rank` to use 16 distinct logical CPUs per rank (64 total).
 - Set `nic_limiter.library` to the external calendar limiter. It must be
   installed separately on the host. Each logical node shares an 80 Gbps
   transmit budget and an 80 Gbps receive budget across its checkpoint QPs.
+- The prepared container uses `master_port_base` 11442. On another host,
+  choose a base that leaves the derived TCP ports free. If binding fails,
+  change the base in the local inventory and start a new run with `--build`.
 
 ## Run
 
-From the repository root, preview the plan and run the main experiment.
-The launcher reads `AE/configs/a800-single.local.json` and selects 2.7B.
+In the prepared container, run the following commands in order. Both
+experiments use `AE/configs/a800-single.local.json` and the 2.7B profile.
+Wait for `RUN_COMPLETE` after each experiment.
 
 ```bash
-bash AE/run_e2e.sh --platform a800 --dry-run
-bash AE/run_e2e.sh --platform a800 --build
+cd /workspace/Megatron-LM
+bash AE/run_e2e.sh --platform a800 --build --mock-data
+bash AE/run_piggyback.sh --platform a800 --mock-data
+bash AE/plot.sh --platform a800
 ```
 
-The main command uses indexed data. If only the tokenizer files are available,
-add `--mock-data` for a synthetic smoke test. Both modes require GPT-2
-vocabulary and merge files. GPU ordinals in `--gpus` refer to the inherited
-`CUDA_VISIBLE_DEVICES` mask.
+E2E builds the native modules. Piggyback reuses that build for four cases,
+running Save and HW1 with asynchronous parity off and then on. The plot
+command combines both experiments.
+
+`--mock-data` selects synthetic input and marks results as smoke tests.
+For indexed data, omit the flag from both runs. Both modes need the GPT-2
+vocabulary and merge files. Use `--dry-run` to preview either experiment.
+GPU ordinals in `--gpus` refer to the inherited `CUDA_VISIBLE_DEVICES` mask.
 
 For a quick 335M check, run only Concord Save.
 
@@ -52,18 +69,29 @@ bash AE/run_e2e.sh --platform a800 \
   --experiments saving --run-id quick-335m --mock-data --build
 ```
 
-## Slurm example for hucc
+## Cleanup
 
-Submit from the host after placing the checkout and local inventory in the
-Concord container. Adjust the checkout and wrapper paths for your installation.
+Use `--resume` with unchanged settings to keep completed measurements. To
+restart from scratch, run cleanup inside the same container as the experiments.
+One command stops the selected training processes, waits for them to exit,
+then archives the run and clears its checkpoints. Choose one command below.
 
 ```bash
-CONTAINER=Concord sbatch --partition=gpu-test --gres=gpu:a800:4 \
-  --cpus-per-task=128 --mem-per-gpu=176G --time=02:15:00 \
-  ~/rdma-nic-partition/run-exec-longcleanup.sh \
-  bash /workspace/Megatron-LM/AE/run_e2e.sh \
-  --platform a800 --mock-data --run-id a800-smoke --build
+bash AE/cleanup.sh --run-id a800-main   # E2E only
+bash AE/cleanup.sh --run-id a800-fig16  # Piggyback only
+bash AE/cleanup.sh --all                # Both default runs
 ```
+
+Add `--dry-run` to preview without sending signals or changing files. The script
+archives results and combined plots in `AE/results/archive/<timestamp>/`.
+Worker logs are archived under the corresponding worker results directory.
+It deletes recorded checkpoint generations (including retained checkpoints)
+and matching limiter files. Other runs, datasets and builds stay in place.
+Cleanup stops if it cannot verify ownership or confirm process exit.
+Wait for `CLEANUP_COMPLETE` before reusing the run name.
+
+Rerun the selected experiment and plot again. Use `--build` for the first
+experiment after a source change, including a standalone Piggyback run.
 
 ## Profile and results
 
@@ -75,18 +103,27 @@ Concord uses asynchronous parity, a reusable exchange thread pool and
 `CONCORD_REUSE_EXCHANGE_THREADS` and `CONCORD_LAYER_FRONTIER_ORDER` from a
 local copy of the workload and pass it with `--config`.
 
-Open `AE/results/a800-main/summary.csv` for the main experiment. The Slurm
-example uses `--run-id a800-smoke`, so its outputs are in `AE/results/a800-smoke/`.
-Each scheme writes one checkpoint,
-reuses it across the selected in-process recovery modes, then removes it after
-success. Use the same command with `--resume` to continue an interrupted run
-with unchanged code, allocation and configuration.
+Each scheme writes one checkpoint, reuses it across the selected in-process
+recovery modes, then removes it after success. To continue an interrupted run,
+add `--resume` with the same code, devices and configuration.
+
+Once the first case starts, check progress from a second terminal in the
+same environment.
 
 ```bash
 bash AE/status.sh --run-dir AE/results/a800-main
+```
+
+Open `AE/results/a800-main/summary.csv` for the E2E means and
+`AE/results/a800-fig16/fig16.csv` for the parity comparison.
+The main run also writes `training_baseline.csv` for Figures 9 and 11
+and `breakdown.csv` for Figure 15(a,b). Figure 16 uses the measured next step.
+
+Find `fig09`, `fig10`, `fig11`, `fig15` and `fig16` in `AE/results/a800-figures/`,
+each in PDF and PNG. To regenerate the main tables from saved records, run
+
+```bash
 bash AE/report.sh --run-dir AE/results/a800-main
 ```
 
-The full 2.7B pilot used GPU-direct sends for Gemini and Concord.
-Only Concord Save has been measured with the new host-side scheduling.
-Keep results from these configurations separate.
+Keep earlier GPU-direct pilot results separate from the current host-memory runs.

@@ -1,4 +1,4 @@
-"""Observe existing submission-baseline timers; no extra validation or GPU waits."""
+"""Observe native checkpoint timers and time a separate training-only run."""
 import functools
 import json
 import os
@@ -56,6 +56,36 @@ class Observer:
     def layerwise(self):
         return self.job["case"]["scheme"] == "concord" and self.job["case"]["operation"] in ("hw1", "hw2")
 
+    @property
+    def fig16(self):
+        return self.job["case"].get("figure") == "fig16"
+
+    def record_next_save_step(self, iteration, elapsed, skipped):
+        # The last measured save is followed by the training step of the
+        # persistence iteration. Its file write happens after train_step.
+        index = iteration - self.job["first_measured_iteration"]
+        if not 1 <= index <= self.job["measured_repeats"]:
+            return
+        if skipped or len(self.samples) != index or self.samples[-1]["iteration"] != iteration-1:
+            raise RuntimeError("Missing or misaligned training step after Figure 16 save")
+        sample = self.samples[-1]
+        sample["metrics"]["next_iteration_s"] = elapsed
+        sample["sources"]["next_iteration_s"] = "following train_step, excluding checkpoint"
+        self.emit("save_sample", **sample)
+
+    def record_recovery_step(self, start, end):
+        self.metrics["recovery_cycle_s"] = end - self.core_start
+        if not self.fig16:
+            self.metrics["next_iteration_s"] = end - start
+        elif self.affected:
+            # Both intervals share this rank's native recovery timer origin.
+            # First-layer forward overlaps recovery of later layers.
+            first = self.metrics.get("recovery_to_first_layer_s")
+            if first is None or not 0 <= first <= self.metrics["recovery_cycle_s"]:
+                raise RuntimeError("Missing or invalid Figure 16 first-layer forward marker")
+            self.metrics["next_iteration_s"] = self.metrics["recovery_cycle_s"] - first
+            self.sources["next_iteration_s"] = "first-layer forward start to train_step end"
+
     def emit(self, event, **fields):
         with (self.path / f"events-rank-{self.rank:04d}.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(dict(event=event, monotonic_ns=time.monotonic_ns(), rank=self.rank, **fields), allow_nan=False) + "\n")
@@ -85,12 +115,36 @@ class Observer:
             self.metrics["recovery_to_first_layer_s"] = float(values["elapsed_s"])
         self.emit("native_recovery_summary", sample=self.sample_index, name=name, values=values)
 
+    def training_step(self, old, get_args, synchronize):
+        def call(*a, **kw):
+            iteration = int(get_args().curr_iteration) + 1
+            repeat = iteration - self.job["first_measured_iteration"] + 1
+            if not 1 <= repeat <= self.job["measured_repeats"]:
+                return old(*a, **kw)
+            synchronize()
+            start = time.perf_counter()
+            result = old(*a, **kw)
+            synchronize()
+            elapsed = time.perf_counter() - start
+            if result[1]:
+                raise RuntimeError("Training-only optimizer iteration was skipped")
+            sample = dict(repeat=repeat, metrics=dict(training_s=elapsed),
+                          sources=dict(training_s="train_step with CUDA completion"))
+            self.samples.append(sample)
+            self.emit("training_sample", iteration=iteration, **sample)
+            return result
+        return call
+
     def install(self):
         import megatron.training.training as tr
+        from megatron.training import get_args
+        if self.job["phase"] == "train":
+            import torch
+            self.hook(tr, "train_step", lambda old: self.training_step(old, get_args, torch.cuda.synchronize))
+            return
         import megatron.training.checkpointing as cp
         import megatron.training.global_vars as gv
         from megatron.core.timers import Timer
-        from megatron.training import get_args
         modules = [__import__("megatron.training."+name+"_legacy", fromlist=["*"])
                    for name in ("concord", "gemini_replicas", "basic_ec", "eccheck")]
 
@@ -168,12 +222,14 @@ class Observer:
                 result = old(*a, **kw)
                 end = time.time()
                 self.last_step = dict(start=start, seconds=end-start, iteration=int(get_args().curr_iteration)+1)
+                if self.fig16 and self.job["phase"] == "save":
+                    self.record_next_save_step(self.last_step["iteration"], end-start, bool(result[1]))
                 if self.recovery_pending:
                     if bool(result[1]): raise RuntimeError("Recovered optimizer iteration was skipped")
                     if not self.core_start: raise RuntimeError("Missing native recovery start")
                     if self.affected and "recovery_s" not in self.metrics:
                         raise RuntimeError("Missing native full-recovery completion point")
-                    self.metrics.update(next_iteration_s=end-start, recovery_cycle_s=end-self.core_start)
+                    self.record_recovery_step(start, end)
                     self.samples.append(dict(repeat=self.sample_index, metrics=dict(self.metrics), sources=dict(self.sources)))
                     self.emit("recovery_sample", **self.samples[-1])
                     if self.layerwise and len(self.samples) == self.job["measured_repeats"]:
@@ -224,7 +280,8 @@ class Observer:
                         sample = dict(repeat=index, iteration=self.save_iteration, metrics=metrics,
                                       sources=dict(save_ready_s="native core pipeline e2e_s", iteration_with_save_s="train_step + core save; outer save setup excluded"))
                         self.samples.append(sample)
-                        self.emit("save_sample", **sample)
+                        if not self.fig16:
+                            self.emit("save_sample", **sample)
                 return result
             return call
         self.hook(Timer, "stop", stop)

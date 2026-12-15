@@ -18,9 +18,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import common
 import controller
+import entry
 import e2e
 import scalability
 import node
+import plot
 import report
 
 
@@ -132,7 +134,7 @@ class E2ETests(unittest.TestCase):
         values = controller.aggregate(records, 32, c, 1)
         self.assertAlmostEqual(values["next_iteration_s"], 2.31)
         self.assertAlmostEqual(values["recovery_s"], 1.07)
-        self.assertAlmostEqual(values["wasted_time_s"], values["recovery_s"]+2.31)
+        self.assertNotIn("wasted_time_s", values)
         with self.assertRaisesRegex(ValueError, "Missing or duplicate"):
             controller.aggregate(records[:-1], 32, c, 1)
         records[0]["metrics"]["next_iteration_s"] = float("nan")
@@ -179,6 +181,7 @@ class E2ETests(unittest.TestCase):
         plan = json.loads(output.getvalue())
         self.assertFalse(plan["ssh_executed"])
         self.assertEqual(len(plan["cases"]), 1)
+        self.assertEqual([b["model"] for b in plan["training_baselines"]], ["14b"])
 
     def test_cleanup_rejects_root_and_outside(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,7 +232,69 @@ class E2ETests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown AE phase"):
             common.job(self.cluster, self.config, save, self.cluster["nodes"][0], "/repo", "run", 1, "validate", 26000)
 
-    def test_one_save_then_three_recovery_jobs_and_one_cleanup(self):
+    def test_training_selection_and_command(self):
+        matrix = common.cases(self.config)
+        self.assertEqual(controller.baseline_models(matrix), ["10b", "14b", "20b"])
+        self.assertEqual(controller.baseline_models([c for c in matrix if c["operation"]=="hw2"]), ["14b"])
+        self.assertEqual(controller.baseline_models([c for c in matrix if c["unsupported"]]), [])
+        for figure in ("fig12", "fig16"):
+            self.assertEqual(controller.baseline_models([dict(c, figure=figure) for c in matrix]), [])
+        job = common.job(self.cluster, self.config, common.training_case("14b"), self.cluster["nodes"][0],
+                         "/repo", "test", 1, "train", 26000)
+        argv = job["argv"]
+        self.assertEqual(argv[argv.index("--train-iters")+1], "7")
+        self.assertIn("--fp16", argv)
+        self.assertIn("--sequence-parallel", argv)
+        self.assertFalse({"--load", "--save", "--use-rdma", "--use-concord", "--use-gemini-replicas",
+                          "--use-basic-ec", "--use-eccheck", "--save-interval"}.intersection(argv))
+
+    def test_training_observer_skips_warmup_and_requires_optimizer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(entry, "os") as system:
+            system.environ = {"RANK": "0"}
+            obs = entry.Observer(dict(output=tmp, first_measured_iteration=3, measured_repeats=5))
+            args = argparse.Namespace(curr_iteration=0)
+            syncs = []
+            step = obs.training_step(lambda skip: (None, skip), lambda: args, lambda: syncs.append(args.curr_iteration))
+            for i in range(7):
+                args.curr_iteration = i
+                step(False)
+            self.assertEqual(syncs, [2,2,3,3,4,4,5,5,6,6])
+            self.assertEqual([s["repeat"] for s in obs.samples], [1,2,3,4,5])
+            with self.assertRaisesRegex(RuntimeError, "skipped"):
+                step(True)
+
+    def test_resume_between_models_shares_baselines_across_schemes(self):
+        selected = [dict(c, status="pending", repeats=[]) for c in common.cases(self.config)
+                    if c["operation"] == "save" and c["model"] in ("10b", "14b")]
+        state = dict(status="running", cases=selected, config=self.config)
+        jobs = []
+        def execute(cluster, payloads, raw):
+            meta = json.loads(payloads["0"]["env"]["AE_JOB"])
+            c, phase = meta["case"], meta["phase"]
+            jobs.append(c["id"])
+            if jobs == ["train-10b", "train-14b"]:
+                raise RuntimeError("simulated interruption")
+            values = (dict(training_s={"10b": 2., "14b": 4.}[c["model"]]) if phase == "train"
+                      else dict(save_ready_s=1., iteration_with_save_s=999.))
+            return [dict(schema=2, rank=r, world=32, timing_protocol="core-pipeline-v1", phase=phase,
+                         case=c["id"], status="completed", affected=False,
+                         samples=[dict(repeat=i, metrics=values) for i in range(1,6)]) for r in range(32)]
+        args = argparse.Namespace(run_id="resume", keep_checkpoints=False)
+        built = dict(repositories={str(n["id"]): "/repo" for n in self.cluster["nodes"]})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(controller, "execute_phase", side_effect=execute), \
+             patch.object(controller, "parallel"), contextlib.redirect_stdout(io.StringIO()):
+            directory = Path(tmp)
+            params = (args, self.cluster, self.config, built, dict(digest="test"), directory)
+            with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+                controller.execute_workloads(state, *params)
+            state = common.read_json(directory/"manifest.json")
+            controller.execute_workloads(state, *params)
+            self.assertEqual([j for j in jobs if j.startswith("train-")], ["train-10b", "train-14b", "train-14b"])
+            rows = plot.read_rows(directory, "main", "l20")
+            fig09 = next(plot.main_panels(rows))[2]
+            self.assertEqual(fig09[0][2], [[(3.,0.)]*5, [(5.,0.)]*5])
+
+    def test_one_baseline_then_save_three_recovery_jobs_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             selected = [dict(c, status="pending", repeats=[]) for c in common.cases(self.config)
@@ -240,6 +305,10 @@ class E2ETests(unittest.TestCase):
                 metadata = json.loads(payloads["0"]["env"]["AE_JOB"])
                 jobs.append((metadata["phase"], metadata["case"]["operation"], metadata["checkpoint"]))
                 c = metadata["case"]
+                if metadata["phase"] == "train":
+                    return [dict(schema=2, rank=r, world=32, phase="train", case=c["id"], status="completed",
+                                 samples=[dict(repeat=i, metrics=dict(training_s=i if r==i else .5))
+                                          for i in range(1,6)]) for r in range(32)]
                 metrics = (dict(save_ready_s=1., iteration_with_save_s=3., save_d2h_s=.3, save_net_s=.8, save_encode_s=.1)
                            if metadata["phase"] == "save" else dict(recovery_s=.7, next_iteration_s=2.,
                            recovery_h2d_s=.4, recovery_net_s=.5, recovery_decode_s=.1))
@@ -251,13 +320,32 @@ class E2ETests(unittest.TestCase):
             with patch.object(controller, "execute_phase", side_effect=execute), patch.object(controller, "parallel") as parallel, \
                  contextlib.redirect_stdout(io.StringIO()):
                 controller.execute_workloads(state, args, self.cluster, self.config, built, dict(digest="test"), directory)
-                self.assertEqual([(p,o) for p,o,_ in jobs], [("save","save"),("measure","sw"),("measure","hw1"),("measure","hw2")])
-                self.assertEqual(len({chpt for _,_,chpt in jobs}),1)
+                self.assertEqual(jobs[0], ("train", "train", None))
+                self.assertEqual([(p,o) for p,o,_ in jobs[1:]], [("save","save"),("measure","sw"),("measure","hw1"),("measure","hw2")])
+                self.assertEqual(len({chpt for _,_,chpt in jobs[1:]}),1)
                 parallel.assert_called_once()
                 self.assertTrue(all(v["action"] == "cleanup" for v in parallel.call_args.args[1].values()))
                 self.assertTrue(all(c["status"] == "completed" and len(c["repeats"]) == 5 for c in selected))
                 controller.execute_workloads(state, args, self.cluster, self.config, built, dict(digest="test"), directory)
-                self.assertEqual(len(jobs),4)  # completed cases never run again
+                self.assertEqual(len(jobs),5)  # completed cases never run again
+            with (directory/"training_baseline.csv").open() as stream:
+                baseline = list(csv.DictReader(stream))
+            self.assertEqual([float(r["training_s"]) for r in baseline], [1,2,3,4,5])
+            self.assertEqual({float(r["mean_s"]) for r in baseline}, {3.})
+            measured = {c["operation"]: c["repeats"][0]["metrics"] for c in selected}
+            self.assertEqual(measured["save"]["iteration_with_save_s"], 4.)
+            self.assertEqual(measured["hw2"]["wasted_time_s"], 3.7)
+            self.assertEqual(measured["hw2"]["next_iteration_s"], 2.)
+            panels = {name: data for name, _, data, _ in plot.main_panels(plot.read_rows(directory, "main"))}
+            self.assertEqual(panels["fig11"][1][2], [[(3.7, 0.)]])
+            measured["hw2"]["wasted_time_s"] = 999.
+            common.write_json(directory/"manifest.json", state)
+            regenerated = report.report(directory)
+            self.assertEqual(next(r["mean_s"] for r in regenerated if r["metric"]=="wasted_time_s"), 3.7)
+            state["training_baselines"]["14b"]["samples_s"].pop()
+            common.write_json(directory/"manifest.json", state)
+            with self.assertRaisesRegex(ValueError, "Incomplete standalone"):
+                report.report(directory)
             with (directory/"breakdown.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual(len(rows),10)
@@ -388,10 +476,15 @@ class E2ETests(unittest.TestCase):
             bash = shutil.which("bash")
             if not bash: self.skipTest("Bash unavailable")
         with tempfile.TemporaryDirectory(prefix="ae shell cwd with spaces ") as tmp:
+            help_text = subprocess.run([str(bash), "--noprofile", "--norc", (common.ROOT/"AE/plot.sh").as_posix(), "--help"],
+                cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
+            self.assertIn("--piggyback-dir", help_text.stdout)
             for script, args in [("build.sh", ["--cluster", "AE/configs/cluster.example.json", "--dry-run"]),
                                  ("run_e2e.sh", ["--cluster", "AE/configs/cluster.example.json", "--run-id", "outside-shell", "--dry-run"]),
                                  ("run_e2e.sh", ["--platform", "a800", "--build", "--dry-run"]),
                                  ("run_e2e.sh", ["--platform", "l20", "--build", "--dry-run"]),
+                                 ("run_piggyback.sh", ["--platform", "a800", "--build", "--dry-run"]),
+                                 ("run_piggyback.sh", ["--platform", "l20", "--build", "--dry-run"]),
                                  ("run_scalability.sh", ["--build", "--dry-run"]),
                                  ("run_scalability.sh", ["--cluster", "AE/configs/cluster16.example.json", "--run-id", "outside-scale-shell", "--dry-run"]),
                                  ("run_a800_single.sh", ["--run-id", "outside-a800-shell", "--dry-run"])]:
@@ -401,6 +494,11 @@ class E2ETests(unittest.TestCase):
                 self.assertFalse(plan["ssh_executed"])
                 if "--platform" in args:
                     platform = args[args.index("--platform")+1]
+                    if script == "run_piggyback.sh":
+                        self.assertEqual(plan["run_id"], platform+"-fig16")
+                        self.assertEqual(len(plan["parity_comparison"]), 4 if platform == "a800" else 12)
+                        self.assertFalse(plan["gpu_executed"])
+                        continue
                     self.assertEqual(plan["run_id"], platform+"-main")
                     self.assertEqual(plan["physical_nodes"], 1 if platform == "a800" else 4)
                     self.assertEqual(sum(not c["unsupported"] for c in plan["cases"]), 19 if platform == "a800" else 49)

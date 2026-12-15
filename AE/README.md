@@ -1,19 +1,61 @@
 # Concord Artifact Evaluation
 
-Use `run_e2e.sh` for saving and recovery on either platform. Use `run_scalability.sh` for L20 scaling. Choose one row, configure the inventory in its guide, then run the command from the repository root.
+## Run the three steps
 
-| Experiment | Build and run | Default result directory |
+Follow the [SSH login instructions](AE_INSTRUCTION.md#reviewer-access) for A800 and L20.
+Both use the same private key, which we will share in a **HotCRP** comment.
+For L20, log in only to the designated control node. We will provide its
+public IP address on the day of your evaluation.
+
+For your own hardware, configure the [A800 host](A800_SINGLE.md#configure-the-host)
+or the [L20 cluster](AE_INSTRUCTION.md#cluster-setup-and-access). Install Matplotlib
+on the plotting machine with `python3 -m pip install -r AE/requirements-analysis.txt`.
+
+In the prepared A800 container, run these commands in order. Wait for
+`RUN_COMPLETE` after each experiment before starting the next command.
+
+```bash
+cd /workspace/Megatron-LM
+bash AE/run_e2e.sh --platform a800 --build --mock-data
+bash AE/run_piggyback.sh --platform a800 --mock-data
+bash AE/plot.sh --platform a800
+```
+
+The A800 demo uses synthetic input. For four L20 servers with indexed data,
+run from your checkout, replace `a800` with `l20` and omit both `--mock-data` flags.
+Piggyback reuses the latest compatible build. Add `--build` to run it independently.
+Add `--dry-run` to either experiment command to preview the plan without GPUs or SSH.
+
+| Step | Output under `AE/results/` | Contents |
 | --- | --- | --- |
-| [A800 main](A800_SINGLE.md) · 2.7B on four GPUs simulating four nodes | `bash AE/run_e2e.sh --platform a800 --build` | `AE/results/a800-main/` |
-| [L20 main](AE_INSTRUCTION.md) · 10B, 14B and 20B on four servers | `bash AE/run_e2e.sh --platform l20 --build` | `AE/results/l20-main/` |
-| [L20 scalability](AE_INSTRUCTION.md#exp4-node-scalability--figure-12) · 14B on 4, 8 and 16 servers | `bash AE/run_scalability.sh --build` | `AE/results/l20-scale/` |
-
-Add `--dry-run` to preview any command without building, connecting to workers or using GPUs. Add `--mock-data` to an E2E command for a synthetic smoke test.
+| E2E | `a800-main/` or `l20-main/` | Saving and recovery for five schemes |
+| [Piggyback](AE_INSTRUCTION.md#figure-16) | `a800-fig16/` or `l20-fig16/` | Concord with async parity off and on |
+| Plot | `a800-figures/` or `l20-figures/` | PDF and PNG for Figures 9–11, 15(a,b) and 16 |
 
 ## Results
 
-Open `summary.csv` for averages, `samples.csv` for individual measurements and `breakdown.csv` for stage timings. Compare the A800 simulation and L20 measurements separately.
+Both experiments save `samples.csv` and `summary.csv`. E2E also writes `breakdown.csv` and Piggyback writes `fig16.csv`.
+E2E measures training alone once per model. All schemes share the mean in `training_baseline.csv` for Figures 9 and 11. Figure 16 uses the actual next iteration.
+The plot command reads the main `summary.csv` and Piggyback `fig16.csv` and generates all five figures.
 
-`--run-id` is an optional name for a run and its result directory. It does not select the model. To repeat an experiment, choose a new name such as `--run-id a800-repeat`. To continue an interrupted run, use the same command with `--resume`.
+Use `--run-id` for a new run name or `--resume` to continue an interrupted run. For custom names, pass the result directories to `plot.sh` with `--main-dir` and `--piggyback-dir`.
+
+## Stop and reset experiments
+
+Run one command on the original Linux controller. Add `--dry-run` to preview.
+
+```bash
+bash AE/cleanup.sh --platform a800 --all   # Main and Piggyback
+bash AE/cleanup.sh --platform l20 --all    # Main, Piggyback and Scalability
+```
+
+Cleanup stops the selected training jobs, removes their recorded checkpoints
+and moves logs, results and figures to timestamped archives. To reset one
+experiment, replace `--all` with `--run-id l20-main` or the original run ID.
+Use `--resume` before cleanup if you want to continue a run.
+
+## L20 scalability
+
+Run [Figure 12](AE_INSTRUCTION.md#exp4-node-scalability--figure-12) separately with `bash AE/run_scalability.sh --build`. It writes 4/8/16-node tables to `AE/results/l20-scale/`.
 
 [Configuration and timing details](AE_DETAILS.md) · [Artifact appendix](artifact_appendix.tex)

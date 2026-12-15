@@ -8,11 +8,14 @@
 
 ### 1. 登录与配置
 
-评审通过评审系统提交公钥；硬件提供者补充入口节点、账号、SSH 端口、环境和
-使用时段。实际命令从一个 Linux 控制节点执行，该节点通过 SSH 连接四个 worker。
-配置 `~/.ssh/config` 中的 `node0` 至 `node3`，提前验证免密连接和主机指纹。
-AE 使用严格 host-key 检查，不自动接受未知主机。
-图12扩展实验最多需要16个worker，对应 `node0` 至 `node15`；控制节点可同时是worker。
+评审使用 **HotCRP** 评论中提供的同一把私钥登录 A800 和 L20。L20 控制节点的公网 IP
+和用户名在评测当天提供。按[登录说明](AE_INSTRUCTION.md#reviewer-access)连接这一台节点，
+即可运行全部 L20 实验并查看汇总结果。私钥保留在评审本机。
+
+以下配置由集群维护者提前完成。控制节点通过 SSH 调度四节点实验的 `node0` 至 `node3`，
+图 12 扩展实验最多使用 `node0` 至 `node15`。在控制节点的 `~/.ssh/config` 中配置各节点别名，
+逐一验证免密连接和主机指纹。若控制节点兼任 worker，也要通过对应别名验证到自身的 SSH 连接。
+AE 启用严格的主机指纹检查。
 
 ```bash
 cp AE/configs/cluster.example.json AE/configs/cluster.local.json
@@ -34,7 +37,7 @@ cp AE/configs/cluster.example.json AE/configs/cluster.local.json
 
 ### 2. 依赖与数据
 
-依赖清单见 [README](README.md#software-dependencies)。A800与L20的软件栈可以
+依赖清单见[软件环境](AE_INSTRUCTION.md#software-environment)。A800与L20的软件栈可以
 不同，文档不强行固定PyTorch等版本。必须在同一训练Python环境中编译native模块。
 
 准备WikiText-en的JSONL文本输入和GPT-2词表/merges。若已有索引数据，直接填写
@@ -107,12 +110,15 @@ bash AE/run_e2e.sh --platform l20 --run-id recovery-14b --experiments recovery -
 不调用硬编码A800网卡、seq4096和batch32的历史shell入口。
 
 50个点中Gemini2/HW2标记unsupported，其余每点保留5个周期样本。
+Fig.9 和 Fig.11 先对每个模型单独跑一次无 checkpoint 的训练。默认预热 2 轮、统计 5 轮。
+每轮取所有 rank 的 `train_step` 墙钟耗时最大值，再对 5 轮求均值 T，同一模型的所有方案共用。
+只测 SW/HW1、扩展性或 Fig.16 时跳过纯训练。断点续跑复用已完成的基准。
 按“模型 × 方案”串行：一次save作业 → 复用checkpoint做SW/HW1/HW2 → 清理。
 默认save共9轮：第1–2轮预热、第3–7轮统计、第8轮唯一一次写盘、第9轮收尾。
 测量轮仍执行原版pack/encode/network，但不写checkpoint payload；第8轮不计入
 Fig.9或Fig.15(a)，其checkpoint供所有后续恢复模式复用。
 每种恢复模式只有一次torchrun，原版inprocess连续重复5次；不是每次重复重新启动。
-完整主矩阵共15次save、34次恢复作业。没有独立validate、NaN污染或字节哈希作业。
+L20 完整主矩阵共 3 次纯训练、15 次 save、34 次恢复作业。没有独立 validate 作业。
 如果只选择recovery/two_failures，则每组仅用2轮准备一份checkpoint，不测额外的save点。
 Fig.15(a)/(b)直接复用这些save/HW1样本的原有分阶段数据，无需新增实验。
 
@@ -126,10 +132,10 @@ ECCheck使用原版offset0：SW物理node1、HW1物理node2、HW2物理node1和n
 | 字段 | 定义 |
 | --- | --- |
 | `save_ready_s` | 原版`e2e_s`核心D2H/通信/编码流水线窗口；排除checkpoint工作区分配、注册及文件写入，不等后台parity完成 |
-| `iteration_with_save_s` | 同轮原始iteration时间减去外层save窗口，再加核心save时间 |
+| `iteration_with_save_s` | Fig.9 使用 `T + save_ready_s` |
 | `recovery_s` | 普通恢复为原版`network_encode + rebuild_sd + 状态注入/H2D`，先逐rank计算再取受影响rank最大值；Concord HW保留`concord_model_h2d.model_h2d_done_s`及流水线重叠 |
 | `next_iteration_s` | 恢复后train_step的实际墙钟时间，包含其等待 |
-| `wasted_time_s` | Fig.11定义的`recovery_s + next_iteration_s` |
+| `wasted_time_s` | Fig.11 使用 `T + recovery_s`（HW2） |
 | `save_d2h_s`、`save_net_s`、`save_encode_s` | 原版save timing字典中的D2H、Net、Enc |
 | `recovery_net_s`、`recovery_decode_s`、`recovery_h2d_s` | 原版恢复timing中的Net、Dec、H2D；Concord HW使用现有pipeline和模型H2D事件 |
 
@@ -140,7 +146,8 @@ HW原版核心计时在workspace初始化/预加载后启动；不计进程启�
 SW从原有分项中排除文件读取、checkpoint缓冲分配、固定内存及setup barrier；保留恢复所需的状态重建与注入。
 状态注入时间是模型/optimizer的load_state_dict墙钟窗口，包含H2D，不能解释为纯DMA时间。
 CSV仅输出上述核心指标；初始化等诊断项仅留在raw日志里，不增加CSV列。旧observer日志可离线重算，缺少原生核心计时则拒绝回退到外层总窗口。
-AE不加入额外CUDA同步、barrier或GPU张量校验。
+只有纯训练作业在被测 `train_step` 前后同步 CUDA。合成指标的置信区间将 T 视为固定值。
+Fig.16 使用实测的下一轮耗时。旧结果缺少独立基准时，重新汇总会保留旧口径并在结果 README 中注明。
 分阶段耗时保留原有含义：Concord的模型H2D跨度可包含流水线间隙，解码可为累计工作时间；
 各阶段可能重叠，不能相加代替E2E。原版缺少的阶段保留为空并标记missing，不补零或另跑实验。
 
@@ -152,17 +159,28 @@ HW是原版inprocess模拟：metadata/文件保留，loader按失败角色选择
 
 ```bash
 bash AE/status.sh --run-dir AE/results/l20-main
-bash AE/stop.sh --run-dir AE/results/l20-main
 
 # 与原运行使用完全相同的选择参数；源码/配置/环境必须匹配。
 bash AE/run_e2e.sh --platform l20 --resume
 ```
 
-使用所选worker上的独占锁，拒绝其他AE运行同时占用。停止只针对本次
-torchrun拥有的进程组，并核对PID启动时间；不会按python进程名全局杀任务。
-控制器使用nohup留在控制节点继续运行。正常退出/中断后释放锁；控制器被强杀
-或节点掉线后可能保留 `.ae-cluster-lock.json`，需确认没有活跃作业后由硬件
-维护者处理。`stop.sh`不强行解锁仍在运行的控制器。
+如需从头重跑，在原 Linux 控制节点执行一条清理命令。需要续跑时请保留原结果和 checkpoint。
+
+```bash
+bash AE/cleanup.sh --platform l20 --all                 # 默认 E2E、Piggyback、Scalability
+bash AE/cleanup.sh --platform l20 --run-id l20-main     # 仅 E2E
+bash AE/cleanup.sh --platform l20 --run-id l20-fig16    # 仅 Piggyback
+bash AE/cleanup.sh --platform l20 --run-id l20-scale    # 扩展实验及其子任务
+```
+
+加 `--dry-run` 可通过 SSH 预览，不停进程、不改文件。默认使用原来的
+`cluster.local.json` 和 `cluster16.local.json`。自定义配置用 `--cluster` 指定，
+同时清理两套配置时用 `--scale-cluster` 指定扩展实验配置。
+预检核对节点、锁和运行记录，随后停止控制器和各节点残留的训练进程，
+删除记录中的 checkpoint，归档各节点日志及控制端结果到各自的
+`AE/results/archive/<时间戳>/`。若节点掉线，恢复连接后重试原命令。
+旧版运行缺少可验证的控制器信息且仍持锁时，清理会拒绝自动解锁。
+清理成功后使用原命令重跑，去掉 `--resume`。
 
 失败时立即汇报并保留已收集原始日志和失败checkpoint；可修复部署原因后resume，
 重试会创建新attempt日志目录。已完成的save或恢复模式不重跑；失败模式会重新运行5个周期。
@@ -177,6 +195,7 @@ AE/results/<run-id>/
   README.md                       结果导航及计时说明
   samples.csv                     每次重复每个指标一行；含失败记录
   summary.csv                     均值、标准差、Student-t 95% CI和n
+  training_baseline.csv           Fig.9 和 Fig.11 各模型每轮纯训练耗时及均值 T
   breakdown.csv                   Fig.15(a)/(b)逐周期E2E及阶段耗时
   raw/<model-system>/<phase-operation-attempt>/
       jobs.json                   精确启动argv和环境
@@ -185,8 +204,10 @@ AE/results/<run-id>/
       nodeN/result-rank-*.json     rank结果或错误
 ```
 
-这些文件保存在控制节点的仓库下。每种模式结束后立即打印五个周期结果并刷新CSV/导航；默认仅生成CSV和结果导航，画图暂不接入。想复制到Windows时，
-同步整个run目录即可，不需要手工搜索训练日志。
+每种模式结束后，控制节点会刷新 CSV 和结果导航。L20 主实验输出 `RUN_COMPLETE` 后，
+执行 `bash AE/run_piggyback.sh --platform l20`，复用已有编译结果。再次看到 `RUN_COMPLETE` 后，
+执行 `bash AE/plot.sh --platform l20`，即可在 `AE/results/l20-figures/` 查看图 9–11、15(a,b) 和 16。
+离线绘图只需主实验的 `summary.csv` 和 Piggyback 的 `fig16.csv`。仅重建数据表可运行以下命令。
 
 ```bash
 bash AE/report.sh --run-dir AE/results/l20-main
@@ -231,7 +252,7 @@ bash AE/run_scalability.sh --cluster AE/configs/cluster16.local.json \
 
 bash AE/status.sh --run-dir AE/results/l20-scale
 bash AE/report.sh --run-dir AE/results/l20-scale
-bash AE/stop.sh --run-dir AE/results/l20-scale
+bash AE/cleanup.sh --platform l20 --run-id l20-scale --dry-run
 ```
 
 `--build`与`--build-manifest`二选一；两者均省略时使用最近成功构建，且必须覆盖

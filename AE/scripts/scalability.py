@@ -86,8 +86,8 @@ def run(args):
         raise ValueError("Build must cover the maximum selected inventory; use --build or --build-manifest")
     token = uuid.uuid4().hex
     controller.acquire(maximum["cluster"], token, args.run_id)
-    state.update(status="running", lock_token=token)
     try:
+        controller.mark_running(directory, state, token)
         for p, child in zip(plans, state["children"]):
             if child["status"] == "completed": continue
             child["status"] = "running"

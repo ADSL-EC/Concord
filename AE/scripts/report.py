@@ -1,4 +1,4 @@
-"""Offline, strict sample aggregation and L20-labeled E2E plots."""
+"""Offline aggregation of measured E2E and Piggyback cycles."""
 import argparse
 import csv
 import math
@@ -6,8 +6,8 @@ import json
 from pathlib import Path, PurePosixPath
 import statistics
 
-from common import read_json, repo_path
-from timing import EXPORT_METRICS, PROTOCOL, replay_record
+from common import read_json, repo_path, workload_id
+from timing import EXPORT_METRICS, PROTOCOL, apply_training_mean, needs_training, replay_record, training_mean
 
 
 def finished_layerwise_case(directory, case, manifest):
@@ -17,7 +17,7 @@ def finished_layerwise_case(directory, case, manifest):
     count = manifest["config"]["sampling"]["measured_repeats"]
     world = manifest["config"]["parallelism"]["nodes"] * manifest["config"]["parallelism"]["gpus_per_node"]
     candidates = []
-    for raw in (directory/"raw"/(case["model"]+"-"+case["scheme"])).glob("measure-"+case["operation"]+"-*"):
+    for raw in (directory/"raw"/workload_id(case)).glob("measure-"+case["operation"]+"-*"):
         try:
             jobs = read_json(raw/"jobs.json")
             if set(jobs) != {str(i) for i in range(manifest["config"]["parallelism"]["nodes"])}: continue
@@ -87,6 +87,9 @@ def core_repeats(directory, case, manifest):
             from controller import aggregate_cycles
             cache[raw] = aggregate_cycles(records, world, case, manifest["config"]["sampling"]["measured_repeats"])
         repeats.append(dict(repeat, metrics=cache[raw][repeat["repeat"]-1], timing_protocol=PROTOCOL))
+    for repeat in repeats:
+        if repeat["status"] == "completed":
+            repeat["metrics"] = apply_training_mean(case, repeat["metrics"], manifest)
     return repeats
 
 # Two-sided 95% Student-t critical values for df=1..30.
@@ -130,6 +133,7 @@ def report(directory, plots=False):
     required = manifest["config"]["sampling"]["measured_repeats"]
     cases = [finished_layerwise_case(directory, c, manifest) for c in manifest["cases"]]
     cases = [dict(c, repeats=core_repeats(directory, c, manifest)) for c in cases]
+    fig16 = bool(cases) and all(c["figure"] == "fig16" for c in cases)
     for c in cases:
         done = [r for r in c["repeats"] if r["status"] == "completed"]
         if len({r["repeat"] for r in done}) != len(done):
@@ -143,12 +147,15 @@ def report(directory, plots=False):
         base.update({k: c.get(k, "") for k in ("nodes", "coding_k", "coding_m", "coding_group_nodes", "replicas", "storage_multiplier", "failed_node_count")})
         base["failed_node_ids"] = ";".join(map(str, c.get("failed_node_ids", [])))
         metrics = sorted(set(PRIMARY[c["operation"]]) | {k for r in done for k in r["metrics"]})
+        if fig16:
+            base["async_parity"] = c["async_parity"]
+            metrics = ["save_ready_s" if c["operation"] == "save" else "recovery_s", "next_iteration_s"]
         for r in c["repeats"]:
             if r["status"] != "completed":
                 samples.append(dict(base, repeat=r["repeat"], attempt=r["attempt"], status=r["status"], error=r.get("error", "")))
             else:
                 for metric, value in r["metrics"].items():
-                    if metric not in EXPORT_METRICS: continue
+                    if metric not in EXPORT_METRICS or (fig16 and metric not in metrics): continue
                     if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                         raise ValueError("Invalid completed measurement")
                     samples.append(dict(base, repeat=r["repeat"], attempt=r["attempt"], metric=metric, seconds=value,
@@ -162,20 +169,45 @@ def report(directory, plots=False):
             summaries.append(row)
     base_fields = ["id", "experiment", "figure", "platform", "smoke", "simulation", "physical_nodes", "nic_limit_gbps", "model", "scheme", "operation",
                    "nodes", "coding_k", "coding_m", "coding_group_nodes", "replicas", "storage_multiplier", "failed_node_count", "failed_node_ids"]
+    if fig16:
+        base_fields.append("async_parity")
     table(directory/"samples.csv", samples, base_fields+["repeat", "attempt", "metric", "seconds", "status", "checks", "error"])
     table(directory/"summary.csv", summaries, base_fields+["metric", "mean_s", "std_s", "ci95_low_s", "ci95_high_s", "n", "status"])
     platform_text = "Platform: **"+platform_name+"**. "
     platform_text += ("Single-host simulation with four logical nodes; shared CPU/PCIe/NIC resources." if simulation
                       else "These are new measurements, not the original paper numbers.")
+    if fig16:
+        from fig16 import comparison
+        comparison(directory, summaries, manifest)
+        if plots:
+            from plot import render_run
+            render_run(directory, "piggyback")
+        return summaries
+    training_note = ""
+    if "training_baselines" in manifest:
+        rows = []
+        for model, baseline in manifest["training_baselines"].items():
+            if baseline["status"] != "completed": continue
+            mean = training_mean(baseline, required)
+            rows.extend(dict(model=model, repeat=i, training_s=t, mean_s=mean)
+                        for i,t in enumerate(baseline["samples_s"], 1))
+        table(directory/"training_baseline.csv", rows, ["model", "repeat", "training_s", "mean_s"])
+        training_note = ("See `training_baseline.csv` for standalone training. T is the mean of the per-step "
+                         "rank maxima for each model. Fig.9 uses T + save_ready_s and Fig.11 uses T + recovery_s. "
+                         "Confidence intervals hold T fixed.")
+    elif any(needs_training(c) for c in cases):
+        training_note = ("Legacy run without standalone training. Iteration and wasted time use the training "
+                         "steps observed in the save and recovery jobs.")
     text = ["# Concord E2E results", "", platform_text, "",
             "Run status: " + manifest.get("status", "unknown"), "",
             "Read `summary.csv` for statistics and `samples.csv` for each repetition. Raw rank events and logs are in `raw/`.", "",
             "Only complete cases with all configured cycles receive statistics. Samples are consecutive cycles in one job, not independent process launches.", "",
-            "Timing protocol: core-pipeline-v1. Saving uses the native D2H/network/coding pipeline window after workspace allocation/registration and before checkpoint file writes. Iteration time is train_step time plus this core save window. Measured cycles do not write payload files.",
+            training_note, "",
+            "Timing protocol: core-pipeline-v1. Saving uses the native D2H/network/coding pipeline window after workspace allocation/registration and before checkpoint file writes. Measured cycles do not write payload files.",
             "Bulk recovery uses native network/decode/rebuild time followed by state injection/H2D; file reads, workspace allocation, connection initialization and setup barriers are excluded. Concord HW retains its existing last-model-H2D CUDA milestone and pipeline overlap. Background parity is excluded.",
             "Fig.15(a)/(b) reuse native save and HW1 stage timings from these same jobs; see breakdown.csv. Overlapping stage durations must not be added to derive E2E.",
-            "Wasted time is core recovery_s plus the following training iteration time, as defined in Fig.11. Setup diagnostics remain only in raw logs and are not exported to CSV.", "",
-            "There is no separate recovery-validation job, GPU-state poisoning, or byte hashing. The observer adds no CUDA waits or distributed barriers.", "",
+            "Setup diagnostics remain only in raw logs and are not exported to CSV.", "",
+            "There is no separate recovery-validation job, GPU-state poisoning, or byte hashing. The observer adds no CUDA waits or distributed barriers to save or recovery.", "",
             "A zero-exit Concord HW job with complete rank events and verified last-layer milestones can be reconstructed when final result JSON files are absent. Original controller failures and raw logs remain unchanged.", "",
             "No real VM/process destruction or communicator restart is performed.", "",
             "| Case | Status | Successful repeats |", "| --- | --- | --- |"]
@@ -196,7 +228,9 @@ def report(directory, plots=False):
             row["status"] = "completed" if all(v != "" for v in [row[k] for k in mapping]) else "missing-native-stage-timing"
             breakdowns.append(row)
     table(directory/"breakdown.csv", breakdowns, ["id", "panel", "model", "scheme", "nodes", "operation", "repeat", "E2E_s", "D2H_s", "H2D_s", "Net_s", "Enc_s", "Dec_s", "status"])
-    if plots: plot(directory, summaries, manifest)
+    if plots:
+        from plot import render_run
+        render_run(directory, "main")
     return summaries
 
 
@@ -224,45 +258,6 @@ def report_scalability(directory, manifest):
         table(directory/name, values, fields)
     (directory/"README.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
     return all_summaries
-
-
-def plot(directory, rows, manifest):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch
-    figure_dir = directory/"figures"; figure_dir.mkdir(exist_ok=True)
-    groups = {"fig09": [("save", "iteration_with_save_s"), ("save", "save_ready_s")],
-              "fig10": [("sw", "recovery_s"), ("hw1", "recovery_s")],
-              "fig11": [("hw2", "recovery_s"), ("hw2", "wasted_time_s")]}
-    schemes = manifest["config"]["schemes"]
-    colors = dict(zip(schemes, ["#757575", "#4c78a8", "#f2b134", "#59a14f", "#d55e00"]))
-    for figure, panels in groups.items():
-        if not any(r["figure"] == figure for r in rows): continue
-        fig, axes = plt.subplots(1, len(panels), figsize=(11, 4.5), squeeze=False)
-        for ax, (operation, metric) in zip(axes[0], panels):
-            subset = [r for r in rows if r["figure"] == figure and r["operation"] == operation and r["metric"] == metric]
-            models = list(dict.fromkeys(r["model"] for r in subset))
-            width = 0.8/max(1, len(schemes))
-            for mi, model in enumerate(models):
-                for si, scheme in enumerate(schemes):
-                    row = next((r for r in subset if r["model"] == model and r["scheme"] == scheme), None)
-                    x = mi - 0.4 + width*(si+0.5)
-                    if row and row["status"] == "completed":
-                        ax.bar(x, row["mean_s"], width, color=colors[scheme],
-                               yerr=row["ci95_high_s"]-row["mean_s"], capsize=2)
-                    else:
-                        label = "N/A" if row and row["status"] == "unsupported" else "missing/failed"
-                        ax.text(x, 0.02, label, rotation=90, transform=ax.get_xaxis_transform(), ha="center", va="bottom", fontsize=7)
-            ax.set_xticks(range(len(models)), models)
-            ax.set_title(operation + ": " + metric.replace("_", " "))
-            ax.set_ylabel("Seconds ("+manifest.get("platform", "L20")+")")
-            ax.set_ylim(bottom=0)
-        fig.suptitle(manifest.get("platform", "L20") + (" single-host simulation" if manifest.get("simulation") else " reproduction") + (" / SMOKE" if manifest.get("smoke") else ""))
-        fig.legend(handles=[Patch(color=colors[s], label=s) for s in schemes], loc="lower center", ncol=len(schemes))
-        fig.tight_layout(rect=(0, 0.08, 1, 0.94))
-        for ext in ("pdf", "png"): fig.savefig(figure_dir/(figure+"."+ext), dpi=160)
-        plt.close(fig)
 
 
 if __name__ == "__main__":
