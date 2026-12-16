@@ -7,25 +7,25 @@ import sys
 from common import FIG13_LAYOUTS, ROOT, repo_path
 
 
+# Series order and palette follow concord_final/{save_iter,multi_nodes}.gp.
 SCHEMES = {
-    "gemini2": ("Gemini2", "#526477"), "gemini3": ("Gemini3", "#538BC4"),
-    "basic_ec": ("BasicEC", "#E3AB42"), "eccheck": ("ECCheck", "#8672B4"),
-    "concord": ("Concord", "#00796B"),
+    "gemini2": ("Gemini", "#999999"), "gemini3": ("Gemini3", "#0072B2"),
+    "basic_ec": ("BasicEC", "#E69F00"), "eccheck": ("ECCheck", "#009E73"),
+    "concord": ("Concord", "#D55E00"),
 }
-MODES = {"off": ("Async parity off", "#65778B"), "on": ("Async parity on", "#00796B")}
-SCALE_SERIES = {
-    "gemini2": ("Gemini", "#929292", "o"),
-    "gemini3": ("Gemini3", "#0072B2", "s"),
-    "basic_ec": ("BasicEC", "#E69F00", "^"),
-    "eccheck": ("ECCheck", "#009E73", "v"),
-    "concord": ("Concord", "#D55E00", "D"),
-}
+MODES = {"off": ("w/o piggyback", "#F8D99A"), "on": ("w piggyback", "#D55E00")}
 SCALE_PANELS = {
     "save": ("save_ready_s", "(a) Checkpoint saving"),
     "sw": ("recovery_s", "(b) Software-failure recovery"),
     "hw1": ("recovery_s", "(c) Hardware-failure recovery"),
 }
 SCALE_NODES = (4, 8, 16)
+CODING_SERIES = {
+    "save": ("Saving", "#0072B2", "s"),
+    "sw": ("Software Failure Recovery", "#E69F00", "^"),
+    "hw1": ("Hardware Failure Recovery", "#D55E00", "D"),
+}
+
 PANELS = {
     "fig09": [("save", "iteration_with_save_s", "Training iteration with save"),
               ("save", "save_ready_s", "Checkpoint saving")],
@@ -38,6 +38,41 @@ STAGES = {
     "save": [("save_d2h_s", "D2H"), ("save_encode_s", "Enc"), ("save_net_s", "Net"), ("save_ready_s", "E2E")],
     "hw1": [("recovery_net_s", "Net"), ("recovery_decode_s", "Dec"), ("recovery_h2d_s", "H2D"), ("recovery_s", "E2E")],
 }
+
+
+def add_intervals(directory, rows, kind):
+    """The compact Fig. 13/16 tables omit CIs. Match the same run's summary by key."""
+    path = directory / "summary.csv"
+    if not path.is_file():
+        return
+
+    def key(row, operation, metric, mode=""):
+        tags = tuple(row[k] for k in ("platform", "simulation", "smoke", "nodes", "model"))
+        layout = (row["coding_k"], row["coding_m"]) if kind == "coding" else ()
+        return tags + layout + (operation, metric, mode)
+
+    summary = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            if row["status"] != "completed" or row["scheme"] != "concord":
+                continue
+            k = key(row, row["operation"], row["metric"], row.get("async_parity", ""))
+            if k in summary:
+                raise ValueError(f"Duplicate measurement in {path}: {k}")
+            summary[k] = row
+    for row in rows:
+        if kind == "coding":
+            fields = [(op, key(row, op, metric), op+"_s") for op, (metric, _) in SCALE_PANELS.items()]
+        else:
+            fields = [(mode, key(row, row["operation"], row["metric"], mode), mode+"_mean_s")
+                      for mode in MODES]
+        for prefix, k, field in fields:
+            source = summary.get(k)
+            if row.get(prefix+"_status") != "completed" or not source or not source.get("ci95_high_s"):
+                continue
+            if not math.isclose(float(source["mean_s"]), float(row[field])):
+                raise ValueError(f"Mean differs from {path}: {k}")
+            row[prefix+"_ci95_high_s"] = source["ci95_high_s"]
 
 
 def read_rows(directory, kind, platform=None):
@@ -60,21 +95,25 @@ def read_rows(directory, kind, platform=None):
                 or any(r["nodes"] != "8" or r["platform"].lower() != "l20" or r["model"] != "14b"
                        or r["simulation"].lower() != "false" for r in rows)):
             raise ValueError(f"Expected eight-node L20 GPT-14B results in {path}")
+        add_intervals(directory, rows, kind)
         return rows
     if len(tags) != 1 or rows[0]["nodes"] != "4" or (platform and rows[0]["platform"].lower() != platform):
         raise ValueError(f"Expected one four-node platform and data mode in {path}")
     if kind == "main" and any(r["figure"] not in PANELS for r in rows):
         raise ValueError(f"Expected main E2E measurements in {path}")
+    if kind == "piggyback":
+        add_intervals(directory, rows, kind)
     return rows
 
 
-def measure(row, prefix="", errors=False):
+def measure(row, prefix="", errors=False, field="mean_s"):
     """Keep zero-valued measurements distinct from missing or unsupported cases."""
     status = row.get(prefix+"status")
     if status != "completed":
         return "N/A" if status == "unsupported" else "missing"
-    value = float(row[prefix+"mean_s"])
-    margin = float(row["ci95_high_s"]) - value if errors else 0.0
+    value = float(row[prefix+field])
+    high = row.get(prefix+"ci95_high_s")
+    margin = float(high) - value if errors and high else 0.0
     if not all(math.isfinite(x) and x >= 0 for x in (value, margin)):
         raise ValueError("Invalid timing or confidence interval")
     return value, margin
@@ -124,7 +163,7 @@ def main_panels(rows):
                 group.append(measure(row if complete else {}))
             values.append(group)
         panels.append((title, [label for _, label in stages], values))
-    yield "fig15", model_name(model)+"  /  overlapping stages", panels, series
+    yield "fig15", model_name(model), panels, series
 
 
 def parity_panels(rows):
@@ -138,165 +177,79 @@ def parity_panels(rows):
         if any(r["operation"] == op for r in rows):
             for key, label in ((metric, title), ("next_iteration_s", "Next iteration after "+("saving" if op == "save" else "HW1"))):
                 panels.append((label, [model_name(m) for m in models],
-                    [[measure(index.get((m, op, key), {}), mode+"_") for mode in MODES] for m in models]))
+                    [[measure(index.get((m, op, key), {}), mode+"_", errors=True) for mode in MODES] for m in models]))
     if not panels:
         raise ValueError("No Save or HW1 Piggyback measurements")
     yield "fig16", "Concord  /  Piggyback", panels, MODES
 
 
-def scale_points(rows):
-    """Select E2E means only. A missing node count must break the line."""
+def scale_points(rows, *, intervals=False):
+    """Select E2E measurements only. Missing node counts must break the line."""
     points = {}
     for row in rows:
         op, scheme = row["operation"], row["scheme"]
-        if op not in SCALE_PANELS or scheme not in SCALE_SERIES:
+        if op not in SCALE_PANELS or scheme not in SCHEMES:
             raise ValueError(f"Unexpected Figure 12 operation or scheme: {op}, {scheme}")
         if row["metric"] != SCALE_PANELS[op][0]:
             continue
         key = op, scheme, int(row["nodes"])
         if key in points:
             raise ValueError(f"Duplicate Figure 12 measurement {key}")
-        result = measure(row)
-        points[key] = math.nan if isinstance(result, str) else result[0]
+        result = measure(row, errors=True)
+        if isinstance(result, str):
+            result = (math.nan, 0.)
+        points[key] = result if intervals else result[0]
     if not points:
         raise ValueError("No Figure 12 saving or recovery metrics")
     return points
 
 
-def render_scale(rows, output, plt):
-    points = scale_points(rows)
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4.3))
-    try:
-        for ax, (op, (_, title)) in zip(axes, SCALE_PANELS.items()):
-            for scheme, (label, color, marker) in SCALE_SERIES.items():
-                values = [points.get((op, scheme, n), math.nan) for n in SCALE_NODES]
-                ax.plot(range(len(SCALE_NODES)), values, color=color, marker=marker,
-                        label=label, linewidth=1.9, markersize=7, markeredgewidth=.6,
-                        markeredgecolor="white")
-            ax.set_xticks(range(len(SCALE_NODES)), SCALE_NODES)
-            ax.set_xlim(-.22, len(SCALE_NODES)-.78)
-            ax.set_ylim(0, ax.get_ylim()[1]*1.08)
-            ax.set_xlabel("Number of nodes")
-            ax.set_ylabel("Time (s)")
-            ax.set_title(title, fontsize=11, pad=10)
-            ax.grid(axis="y", color="#DEE5EB")
-            ax.spines[["top", "right"]].set_visible(False)
-        fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center",
-                   ncol=len(SCALE_SERIES), frameon=False)
-        title = "Figure 12    /    Scalability · GPT-14B · L20"
-        if rows[0]["smoke"].lower() == "true":
-            title += " · synthetic data"
-        total = len(SCALE_PANELS) * len(SCALE_SERIES) * len(SCALE_NODES)
-        count = sum(math.isfinite(v) for v in points.values())
-        if count < total:
-            title += f" · {count}/{total} measurements available"
-        fig.suptitle(title)
-        fig.tight_layout(rect=(0, .10, 1, .95))
-        for ext in ("pdf", "png"):
-            fig.savefig(output / ("fig12."+ext), dpi=170)
-        print("PLOTTED", output / "fig12", "(pdf, png)")
-    finally:
-        plt.close(fig)
+def line_panels(rows, kind):
+    missing = (math.nan, 0.)
+    if kind == "scale":
+        points = scale_points(rows, intervals=True)
+        series = {s: (*SCHEMES[s], marker) for s, marker in zip(SCHEMES, "os^vD")}
+        panels = [(title, SCALE_NODES, [[points.get((op, s, n), missing) for n in SCALE_NODES]
+                                        for s in series]) for op, (_, title) in SCALE_PANELS.items()]
+        return "fig12", panels, series
 
-
-def render_coding(rows, output, plt):
     points = {}
     for row in rows:
         key = int(row["coding_k"]), int(row["coding_m"])
         if key in points or key not in FIG13_LAYOUTS:
             raise ValueError(f"Duplicate or unexpected coding layout {key}")
-        points[key] = row
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True)
-    try:
-        for ax, panel, title in zip(axes, ([(2,2), (4,2), (6,2)], [(2,2), (2,3), (2,4)]),
-                                    ("(a) Fixed m = 2", "(b) Fixed k = 2")):
-            for op, label, color, marker in (("save", "Saving", "#0072B2", "s"),
-                                            ("sw", "Software failure recovery", "#E69F00", "^"),
-                                            ("hw1", "Hardware failure recovery", "#D55E00", "D")):
-                values = []
-                for key in panel:
-                    row = points.get(key, {})
-                    if row.get(op+"_status") != "completed":
-                        values.append(math.nan)
-                        continue
-                    value = float(row[op+"_s"])
-                    if not math.isfinite(value) or value < 0:
-                        raise ValueError("Invalid Figure 13 timing")
-                    values.append(value)
-                ax.plot(range(3), values, color=color, marker=marker, label=label, linewidth=2)
-            ax.set_xticks(range(3), [f"k={k}" if ax is axes[0] else f"m={m}" for k, m in panel])
-            ax.set_xlim(-.25, 2.25)
-            ax.set_title(title)
-            ax.grid(axis="y", color="#DEE5EB")
-            ax.spines[["top", "right"]].set_visible(False)
-        axes[0].set_ylim(bottom=0)
-        axes[0].set_ylabel("Time (s)")
-        fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center", ncol=3, frameon=False)
-        tag = " · synthetic data" if rows[0]["smoke"].lower() == "true" else ""
-        fig.suptitle("Figure 13    /    Concord · GPT-14B · 8 L20 nodes" + tag)
-        fig.tight_layout(rect=(0, .1, 1, .95))
-        for ext in ("pdf", "png"):
-            fig.savefig(output / ("fig13."+ext), dpi=170)
-        print("PLOTTED", output / "fig13", "(pdf, png)")
-    finally:
-        plt.close(fig)
+        points[key] = {}
+        for op in CODING_SERIES:
+            if row.get(op+"_status") == "completed":
+                points[key][op] = measure(row, op+"_", errors=True, field="s")
+    panels = []
+    for i, (var, title) in enumerate((("k", "(a) Fixed m = 2"), ("m", "(b) Fixed k = 2"))):
+        layouts = [pair for pair in FIG13_LAYOUTS if pair[1-i] == 2]
+        labels = [f"{var}={pair[i]}" for pair in layouts]
+        panels.append((title, labels, [[points.get(pair, {}).get(op, missing) for pair in layouts]
+                                       for op in CODING_SERIES]))
+    return "fig13", panels, CODING_SERIES
 
 
 def render(rows, kind, output):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch
+    # Keep Matplotlib optional for training and CSV-only reports.
+    from paper_plots import draw_bars, draw_lines
 
     first = rows[0]
     source = first["platform"]
     if first["simulation"].lower() == "true":
         source += " single-host simulation"
     if first["smoke"].lower() == "true":
-        source += "  /  synthetic data"
+        source += " · synthetic data"
     output.mkdir(parents=True, exist_ok=True)
-    if kind == "scale":
-        return render_scale(rows, output, plt)
-    if kind == "coding":
-        return render_coding(rows, output, plt)
-    for name, note, panels, series in (main_panels(rows) if kind == "main" else parity_panels(rows)):
-        width = 0.80 / len(series)
-        ncols = min(2, len(panels))
-        nrows = len(panels) // ncols
-        fig, axes = plt.subplots(nrows, ncols, figsize=(max(9.5, 6.2*ncols), 3.65*nrows+1), squeeze=False)
-        try:
-            for ax, (title, labels, groups) in zip(axes.flat, panels):
-                for i, group in enumerate(groups):
-                    for j, (value, (_, color)) in enumerate(zip(group, series.values())):
-                        x = i - 0.4 + width*(j+0.5)
-                        if isinstance(value, str):
-                            ax.text(x, .035, value, transform=ax.get_xaxis_transform(), rotation=90,
-                                    ha="center", va="bottom", fontsize=8, color="#556173")
-                            continue
-                        mean, margin = value
-                        ax.bar(x, mean, width*.91, color=color, yerr=margin or None,
-                               capsize=2, error_kw={"elinewidth": 1, "ecolor": "#263642"})
-                        if len(group)*len(groups) <= 7 or mean == 0:
-                            ax.annotate(f"{mean:.3f}" if mean else "0", (x, mean+margin),
-                                        xytext=(0, 4), textcoords="offset points", ha="center", fontsize=8)
-                ax.set_xticks(range(len(labels)), labels)
-                ax.set_xlim(-.52, len(labels)-.48)
-                ax.set_ylim(0, ax.get_ylim()[1]*1.15)
-                ax.set_ylabel("Time (s)")
-                ax.set_title(title, loc="left", fontweight="bold", pad=11)
-                ax.grid(axis="y", color="#DEE5EB")
-                ax.set_axisbelow(True)
-                for side in ("top", "right"):
-                    ax.spines[side].set_visible(False)
-            fig.suptitle(f"Figure {int(name[3:])}    /    {source}    /    {note}", fontsize=11, color="#394959")
-            fig.legend(handles=[Patch(color=c, label=l) for l, c in series.values()],
-                       loc="lower center", ncol=len(series), frameon=False)
-            fig.tight_layout(rect=(0, .12/nrows, 1, .96), h_pad=2, w_pad=2)
-            for ext in ("pdf", "png"):
-                fig.savefig(output / (name+"."+ext), dpi=170)
-            print("PLOTTED", output / name, "(pdf, png)")
-        finally:
-            plt.close(fig)
+    if kind in ("scale", "coding"):
+        name, panels, series = line_panels(rows, kind)
+        draw_lines(output, name, panels, series, source+" · GPT-14B")
+    else:
+        figures = main_panels(rows) if kind == "main" else parity_panels(rows)
+        for name, note, panels, series in figures:
+            tag = source + (" · GPT-" + note if name == "fig15" else "")
+            draw_bars(output, name, panels, series, tag)
 
 
 def render_run(directory, kind):

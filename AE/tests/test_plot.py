@@ -50,6 +50,50 @@ def scale_fixture():
 
 
 class PlotTests(unittest.TestCase):
+    def test_coding_panels_share_k2_m2_and_match_intervals_by_layout(self):
+        tags = dict(platform="L20", nodes="8", simulation="False", smoke="False", model="14b")
+        rows = [dict(tags, coding_k=k, coding_m=m, save_status="completed", save_s=10*k+m,
+                     sw_status="failed", hw1_status="missing") for k, m in common.FIG13_LAYOUTS]
+        summaries = [dict(tags, coding_k=k, coding_m=m, scheme="concord", operation="save",
+                          metric="save_ready_s", status="completed", mean_s=10*k+m,
+                          ci95_high_s=10*k+m+.25) for k, m in reversed(common.FIG13_LAYOUTS)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            write_table(path/"fig13.csv", rows)
+            write_table(path/"summary.csv", summaries)
+            _, (left, right), _ = plot.line_panels(plot.read_rows(path, "coding"), "coding")
+            self.assertEqual(left[2][0], [(22, .25), (42, .25), (62, .25)])
+            self.assertEqual(right[2][0], [(22, .25), (23, .25), (24, .25)])
+            self.assertTrue(math.isnan(right[2][1][0][0]))
+            summaries[0]["mean_s"] = 99
+            write_table(path/"summary.csv", summaries)
+            with self.assertRaisesRegex(ValueError, "Mean differs"):
+                plot.read_rows(path, "coding")
+
+    def test_piggyback_intervals_do_not_mix_modes_or_operations(self):
+        _, rows = fixture("A800", "2p7b")
+        summary = [dict(row, scheme="concord", status="completed", async_parity=mode,
+                        mean_s=row[mode+"_mean_s"],
+                        ci95_high_s=float(row[mode+"_mean_s"])+(.5 if mode=="on" else .25))
+                   for row in rows if row["operation"] == "save" for mode in ("on", "off")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            write_table(path/"fig16.csv", rows)
+            write_table(path/"summary.csv", summary)
+            panels = next(plot.parity_panels(plot.read_rows(path, "piggyback")))[2]
+            self.assertEqual(panels[0][2][0], [(2., .25), (1., .5)])
+            self.assertEqual(panels[2][2][0], [(2., 0.), (1., 0.)])
+
+    def test_scale_intervals_follow_node_order_and_missing_data(self):
+        rows = scale_fixture()
+        rows[0]["status"] = "failed"
+        for row in rows:
+            row["ci95_high_s"] = str(float(row["mean_s"])+.125)
+        _, panels, _ = plot.line_panels(rows, "scale")
+        curve = panels[0][2][0]
+        self.assertEqual(curve[:2], [(2.5, .125), (1.25, .125)])
+        self.assertTrue(math.isnan(curve[2][0]))
+
     def test_l20_coding_still_works_without_scale(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(plot, "ROOT", Path(tmp)), \
                 patch.object(sys, "argv", ["plot.py", "--platform", "l20"]), patch.object(plot, "render") as render:

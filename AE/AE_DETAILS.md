@@ -308,6 +308,27 @@ launch arguments and environment. Each `nodeN/` contains `launch.log`,
 Reporting checks ranks and samples before computing statistics. Unsupported,
 failed or incomplete cases have no mean. The plots use the measured results.
 
+### Paper figures
+
+`AE/plot.sh` uses Matplotlib to reproduce the layouts of the paper's final
+Gnuplot scripts. Labels, axis limits and error bars come from the current
+run. No original paper measurements or external Gnuplot installation are needed.
+
+| Figure | Original plot scripts | AE measurements |
+| --- | --- | --- |
+| 9 | `save_iter.gp`, `save_e2e.gp` | Iteration including saving, then saving alone |
+| 10 | `software_e2e.gp`, `hw_rtf.gp` | SW and HW1 recovery |
+| 11 | `hw2_e2e.gp` | HW2 recovery and wasted time. A red cross marks an unsupported case. |
+| 12 | `multi_nodes.gp` | Save, SW and HW1 on 4, 8 and 16 nodes |
+| 13 | `concord_km.gp` | Fixed m = 2, then fixed k = 2 |
+| 15(a,b) | `breakdown.gp` | The outline shows measured E2E time. The three bars show overlapping stages. |
+| 16 | `piggyback.gp` | Save and HW1 with the corresponding next iterations, parity off and on |
+
+Keep `summary.csv` beside `fig13.csv` and `fig16.csv` for 95% confidence
+intervals. The compact tables alone give means only. Figure 15 omits error
+bars. The AE runs do not measure the bandwidth sweep in Figure 14 or the
+pipeline variants in Figure 15(c).
+
 ### Resume or reset
 
 A failed job retains its logs and available checkpoint. Fix deployment errors
