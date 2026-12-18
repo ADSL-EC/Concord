@@ -593,7 +593,7 @@ private:
         }
     }
 
-    int post_recv_chunked_(uint8_t* buf, size_t total, ibv_mr* mr) {
+    int post_recv_chunked_(uint8_t* buf, size_t total, ibv_mr* mr, uint64_t tag) {
         size_t remaining = total, offset = 0;
         int posted = 0;
         while (remaining > 0) {
@@ -608,6 +608,7 @@ private:
                 sge[i].length = static_cast<uint32_t>(cur);
                 sge[i].lkey = mr->lkey;
                 memset(&wr[i], 0, sizeof(wr[i]));
+                wr[i].wr_id = tag;
                 wr[i].sg_list = &sge[i];
                 wr[i].num_sge = 1;
                 wr[i].next = (i + 1 < nchunks) ? &wr[i + 1] : nullptr;
@@ -652,8 +653,21 @@ private:
     }
 
     // Poll one completion at a time on this channel's private CQ.
-    void poll_cq(ibv_cq* cq, int count) {
+    // Logical layer lanes can share a QP. The receive waiters may run in a
+    // different order from the posted WRs. Only the matching tag's last CQE
+    // makes its buffer safe to encode. Access under recv_mtx_ only.
+    std::map<uint64_t, int> pending_recv_completions_;
+
+    void poll_cq(ibv_cq* cq, int count, uint64_t expected_tag = 0) {
         int done = 0;
+        if (cq == recv_cq_) {
+            auto it = pending_recv_completions_.find(expected_tag);
+            if (it != pending_recv_completions_.end()) {
+                done = std::min(count, it->second);
+                it->second -= done;
+                if (!it->second) pending_recv_completions_.erase(it);
+            }
+        }
         while (done < count) {
             ibv_wc wc;
             int n = ibv_poll_cq(cq, 1, &wc);
@@ -662,6 +676,10 @@ private:
                 if (wc.status != IBV_WC_SUCCESS)
                     throw std::runtime_error(
                         "Concord RDMA: CQ error status=" + std::to_string(wc.status));
+                if (cq == recv_cq_ && wc.wr_id != expected_tag) {
+                    ++pending_recv_completions_[wc.wr_id];
+                    continue;
+                }
                 ++done;
             }
         }
@@ -785,7 +803,7 @@ private:
                         throw std::runtime_error("prepared tagged receive exceeds capacity");
                     ibv_mr* mr = find_mr(reinterpret_cast<uintptr_t>(buffer), size);
                     if (!mr) throw std::runtime_error("unregistered prepared tagged receive buffer");
-                    completions = post_recv_chunked_(buffer, size, mr);
+                    completions = post_recv_chunked_(buffer, size, mr, tag);
                 } catch (const std::exception& e) {
                     error = e.what();
                 }
@@ -961,7 +979,7 @@ public:
             throw std::runtime_error("Concord prepared tagged receive: channel stopped");
         {
             std::lock_guard<std::mutex> recv_lock(recv_mtx_);
-            poll_cq(recv_cq_, completions);
+            poll_cq(recv_cq_, completions, tag);
         }
         {
             std::lock_guard<std::mutex> lk(tag_mtx_);
