@@ -185,11 +185,15 @@ def draw_lines(output, name, panels, series, source):
     scale = name == "fig12"
     with canvas(output, name, source, 1, len(panels), 12 if scale else 9.6, 4.25) as (fig, axes):
         for i, (ax, (title, labels, curves)) in enumerate(zip(axes.flat, panels)):
-            for (label, color, marker), curve in zip(series.values(), curves):
+            for j, ((label, color, marker), curve) in enumerate(zip(series.values(), curves)):
                 means = [value for value, _ in curve]
-                ax.plot(range(len(labels)), means, marker=marker, markersize=9, linewidth=2.2,
+                xs = range(len(labels))
+                if scale and len(labels) == 1:
+                    # Separate the schemes within the single tick so equal times stay visible.
+                    xs = [(j - (len(series)-1)/2)*.085]
+                ax.plot(xs, means, marker=marker, markersize=9, linewidth=2.2,
                         label=label, color=color)
-                for x, (mean, margin) in enumerate(curve):
+                for x, (mean, margin) in zip(xs, curve):
                     if math.isfinite(mean) and margin:
                         ax.errorbar(x, mean, margin, color="black", fmt="none", capsize=3, lw=.85, zorder=4)
             ax.set_xticks(range(len(labels)), labels)

@@ -103,14 +103,47 @@ the controller itself if it also trains. The scripts enable strict host key
 checking. Reviewers connect only to the controller and keep the reviewer key
 on their own machine.
 
-For Figures 12 and 13, copy the inventory once on a new deployment and configure
-all 16 workers, `node0` through `node15`. The coding study uses the first eight.
+For Figures 12 and 13, the operator prepares `AE/hosts.txt` on the control
+node. List one private IPv4 address or SSH alias per line in the desired
+worker order, including the controller first if it trains. Blank lines and
+`#` comments are allowed. The file is excluded from Git and worker snapshots.
 
-```bash
-cp AE/configs/cluster16.example.json AE/configs/cluster16.local.json
+```text
+10.0.0.10
+10.0.0.11
+10.0.0.12
+10.0.0.13
 ```
 
-Replace every `REPLACE_*` placeholder in the selected workers. Check these fields.
+Run `bash AE/build.sh` once. Use `--hosts PATH` for a different list and
+`--template PATH` to override the defaults in `AE/configs/cluster16.example.json`.
+Only the top-level settings are used. The builder replaces the node entries.
+
+1. SSH probes identify eight L20 GPUs, 128 logical CPUs, the control
+   interface and two active eRDMA devices per worker. The native extensions
+   require port 1, GID 1. Ranks 0–3 use the device matching the control IP,
+   and ranks 4–7 use the second device. Each rank receives 16 logical CPUs.
+2. Connection timeouts, refused connections and unreachable routes are
+   reported as `L20_OFFLINE`. Authentication, host-key and hardware errors
+   stop the build. The first 4, 8 or 16 reachable workers form the largest
+   supported set. For example, 12 reachable hosts yield eight selected
+   workers and four listed under `L20_UNUSED`.
+3. The controller supplies missing WikiText `.bin` and `.idx` files and
+   tokenizer files from the configured paths. The bundled GPT-2 tokenizer
+   files are a fallback. Pre-stage files over 64 MiB. Existing files are
+   checked by hash and never overwritten. The build deploys the source,
+   compiles all schemes and verifies GPTDataset index caches on every worker.
+4. `AE/build/l20.json` points to the successful manifest, with
+   `cluster.local.json` alongside the manifest. Both experiments use that
+   build even if a later A800 build updates `latest.json`. A missing worker
+   at run time stops the experiment. Clean up interrupted runs before
+   changing the list or replacing workers, then rebuild.
+
+The operator must provision SSH access, the GPU and RDMA drivers,
+`nvidia_peermem`, huge pages and dependencies before building.
+For a manually managed cluster, copy `AE/configs/cluster16.example.json` to
+`AE/configs/cluster16.local.json`, fill in the fields below and pass
+`--cluster AE/configs/cluster16.local.json` to both experiment commands.
 
 | Field | Configuration |
 | --- | --- |
@@ -124,19 +157,21 @@ Replace every `REPLACE_*` placeholder in the selected workers. Check these field
 
 ### Figure 12 scalability
 
-Configure `AE/configs/cluster16.local.json` through the largest selected node
-count. The default sweep runs Save, SW and HW1 on 4, 8 and 16 nodes, with 15
-cases per size and five samples per case. All sizes use GPT-14B, TP8 and DP1.
+The default sweep runs Save, SW and HW1 at every size reported by the build
+(4, 8 or 16). Each size has 15 cases and five samples per case.
+All sizes use GPT-14B, TP8 and DP1.
 PP equals the node count.
 
 ```bash
 bash AE/run_scalability.sh --dry-run
-bash AE/run_scalability.sh --build
+bash AE/run_scalability.sh
 bash AE/status.sh --run-dir AE/results/l20-scale
 bash AE/report.sh --run-dir AE/results/l20-scale
 ```
 
-For a subset, use a separate run ID.
+Use `--nodes 8` for a single eight-node measurement or `--nodes 4 8` for two
+sizes. Use a separate run ID to keep earlier results. For a manual inventory,
+build the selected subset with the following command.
 
 ```bash
 bash AE/run_scalability.sh --cluster AE/configs/cluster16.local.json \
@@ -144,8 +179,7 @@ bash AE/run_scalability.sh --cluster AE/configs/cluster16.local.json \
 ```
 
 Wait for `SCALABILITY_COMPLETE` before starting the coding study. Each scale
-prints `RUN_COMPLETE` and `SCALE_COMPLETE` as it finishes. The sweep builds
-once on the largest selected set and holds an exclusive
+prints `RUN_COMPLETE` and `SCALE_COMPLETE` as it finishes. The sweep holds an exclusive
 lock on that set. Smaller runs use ordered prefixes of the same inventory.
 An existing build must cover the largest set and match the source and machine
 configuration. Resume with identical selections to skip completed sizes and modes.
@@ -170,16 +204,17 @@ Run `bash AE/plot.sh --platform l20 --only scale` to generate Figure 12
 from the combined `summary.csv` alone. For a custom run ID, use
 `--scale-dir AE/results/<run-id>` to select the parent directory.
 The script writes `figures/fig12.pdf` and `figures/fig12.png` under that
-directory. Missing or failed cases leave gaps in the lines.
+directory. Only sizes and schemes in the summary appear. Missing or failed
+measurements within that selection leave gaps.
 
-Keep the sibling `l20-scale-n4`, `l20-scale-n8` and `l20-scale-n16` directories
-with the parent when copying results. They contain the original worker records.
+Keep the selected child directories (for example, `l20-scale-n8`) with the
+parent when copying results. They contain the original worker records.
 
 ### Figure 13 layout
 
-After the [scalability sweep](README.md#scalability-and-coding-parameters-on-l20),
-`bash AE/run_coding.sh` reuses the latest build on the first eight workers.
-For a standalone run without a compatible build, use `bash AE/run_coding.sh --build`.
+`bash AE/run_coding.sh` uses the first eight workers of the shared L20 build.
+Figure 13 can run independently of Figure 12. With `AE/hosts.txt` present,
+`--build` on either experiment repeats discovery and the shared build.
 The study uses GPT-14B with TP8, PP8 and DP1. The group size
 stays at eight. For each stripe, Concord reads the first k columns for data
 and the next m for parity from `poa_n8.txt`. The sum k + m can be less than
@@ -187,18 +222,18 @@ eight. Each of the five layouts runs Save, SW and HW1 in order and reuses
 its own checkpoint. SW and HW1 target all eight ranks on node0.
 
 Use `--cluster` for a custom eight-node inventory. For a single layout,
-`bash AE/run_coding.sh --k 2 --m 3 --build` writes to
+`bash AE/run_coding.sh --k 2 --m 3` writes to
 `AE/results/l20-fig13-k2-m3/`. Use that run ID for status and cleanup.
 
 ## Build and verification
 
 Use `--dry-run` on an experiment command to inspect the plan without SSH,
-compilation or GPU work. Use `--build-only` to deploy and compile without
-training. For example, on a new L20 deployment, choose one of the following.
+compilation or GPU work. On L20, preview the candidate list offline, then
+deploy and compile without training.
 
 ```bash
-bash AE/run_coding.sh --build-only --dry-run
-bash AE/run_coding.sh --build-only
+bash AE/build.sh --dry-run
+bash AE/build.sh
 ```
 
 The build covers the dataset helper, the Gemini2/3 extension, BasicEC,

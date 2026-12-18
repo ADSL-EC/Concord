@@ -7,13 +7,14 @@ import sys
 
 import controller
 import e2e
+import l20
 import scalability
-from common import FIG13_LAYOUTS, inventory_path, read_json, repo_path, validate
+from common import FIG13_LAYOUTS, read_json, repo_path, validate
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="bash AE/run_coding.sh", description=__doc__, allow_abbrev=False)
-    p.add_argument("--cluster", help="L20 inventory, first eight workers of cluster16.local.json by default")
+    p.add_argument("--cluster", help="Manual L20 inventory instead of the shared L20 build")
     p.add_argument("--config", default="AE/configs/scalability.example.json", help="Same GPT-14B profile as Fig. 12")
     p.add_argument("--k", type=int, help="Data blocks, used together with --m for one point")
     p.add_argument("--m", type=int, help="Parity blocks, used together with --k for one point")
@@ -36,7 +37,7 @@ def parse_args(argv=None):
 
 
 def resolve(args):
-    inventory = read_json(inventory_path(args.cluster, "cluster16", args.dry_run))
+    inventory = l20.inventory(args)
     profiles, _ = scalability.profiles(inventory, read_json(repo_path(args.config)), [8], ["concord"])
     cluster, config = profiles[0]["cluster"], profiles[0]["config"]
     if config["parallelism"]["tp"] != 8:
@@ -59,7 +60,7 @@ def main(argv=None):
         cluster, config = resolve(args)
         if args.dry_run:
             controller.preview(cluster, config, args.run_id)
-        else:
+        elif not (args.build_only and args.build_manifest):
             e2e.execute(args, cluster, config)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print("AE_ERROR:", exc, file=sys.stderr)

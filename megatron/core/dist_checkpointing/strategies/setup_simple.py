@@ -8,6 +8,8 @@ from pybind11.setup_helpers import Pybind11Extension, build_ext
 import pybind11
 import torch
 import os
+from pathlib import Path
+import sys
 
 print(f"PyTorch version: {torch.__version__}")
 
@@ -167,46 +169,28 @@ if not torch_include:
 pybind11_include = pybind11.get_include()
 print(f"PyBind11 include: {pybind11_include}")
 
-# Check for NCCL availability
-nccl_available = False
-nccl_lib_dirs = []
-nccl_libs = []
-nccl_include_dirs = []
+def find_nccl():
+    # PyTorch wheels often ship NCCL in a separate nvidia-nccl-cuXX package
+    # with only libnccl.so.2. Keep headers and library from the same prefix.
+    roots = [Path(os.environ["NCCL_HOME"])] if os.environ.get("NCCL_HOME") else []
+    roots.extend(Path(p) / "nvidia/nccl" for p in sys.path if p)
+    roots.extend(map(Path, ("/usr/local/nccl", "/opt/nccl", "/usr",
+                            "/usr/local", "/usr/local/cuda", "/opt/cuda")))
+    for root in roots:
+        for inc in ("include", "include/nccl", "include/x86_64-linux-gnu"):
+            if not (root / inc / "nccl.h").is_file():
+                continue
+            for lib in ("lib", "lib64", "lib/x86_64-linux-gnu"):
+                for name in ("libnccl.so", "libnccl.so.2"):
+                    library = root / lib / name
+                    if library.is_file():
+                        return str((root / inc).absolute()), library.absolute()
+    raise RuntimeError("ECCheck needs nccl.h and libnccl.so or libnccl.so.2. "
+                       "Install the matching NCCL development files or set NCCL_HOME.")
 
-# Try to find NCCL library
-nccl_lib_paths = [
-    "/usr/local/nccl/lib",
-    "/opt/nccl/lib", 
-    "/usr/lib/x86_64-linux-gnu",
-    "/usr/local/cuda/lib64",
-    "/opt/cuda/lib64",
-]
 
-for path in nccl_lib_paths:
-    if os.path.exists(os.path.join(path, "libnccl.so")):
-        nccl_lib_dirs.append(path)
-        nccl_libs.append("nccl")
-        nccl_available = True
-        print(f"Found NCCL library at: {path}")
-        break
-
-# Try to find NCCL headers
-nccl_header_paths = [
-    "/usr/local/nccl/include",
-    "/opt/nccl/include",
-    "/usr/include/nccl",
-    "/usr/local/cuda/include",
-    "/opt/cuda/include",
-]
-
-for path in nccl_header_paths:
-    if os.path.exists(os.path.join(path, "nccl.h")):
-        nccl_include_dirs.append(path)
-        print(f"Found NCCL headers at: {path}")
-        break
-
-if not nccl_available:
-    print("Warning: NCCL not found, building without NCCL support")
+nccl_include, nccl_library = find_nccl()
+print(f"Found NCCL headers at {nccl_include}, library at {nccl_library}")
 
 # Check for RDMA libraries (optional, for InfiniBand support)
 # Try to find RDMA libraries (libibverbs and librdmacm)
@@ -343,14 +327,16 @@ ext_modules = [
         include_dirs=[
             *torch_include,
             pybind11_include,
-            *nccl_include_dirs,
+            nccl_include,
             *cuda_include,
             *rdma_include_dirs,
         ],
-        libraries=nccl_libs + cuda_libs + rdma_libs + boost_libs,
-        library_dirs=nccl_lib_dirs + cuda_lib_dirs + rdma_lib_dirs + boost_lib_dirs,
+        extra_objects=[str(nccl_library)],
+        runtime_library_dirs=[str(nccl_library.parent)],
+        libraries=cuda_libs + rdma_libs + boost_libs,
+        library_dirs=cuda_lib_dirs + rdma_lib_dirs + boost_lib_dirs,
         define_macros=[
-            ("NCCL_AVAILABLE", "1") if nccl_available else ("NCCL_AVAILABLE", "0"),
+            ("NCCL_AVAILABLE", "1"),
             ("RDMA_AVAILABLE", "1") if rdma_available else ("RDMA_AVAILABLE", "0"),
         ],
         cxx_std=17,

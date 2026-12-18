@@ -4,21 +4,32 @@ import copy
 from pathlib import Path
 import re
 import signal
+import subprocess
 import uuid
 
-from common import ROOT, SCHEMES, cases, digest, inventory_path, is_local, job, read_json, repo_path, validate, write_json
+from common import ROOT, SCHEMES, cases, digest, is_local, job, read_json, repo_path, validate, write_json
 import controller
+import l20
 from report import report
+
+
+SCALES = (4, 8, 16)
 
 
 def profiles(inventory, specification, sizes, schemes=None):
     if inventory.get("platform", "L20") != "L20" or is_local(inventory):
         raise ValueError("Scalability requires an L20 cluster. Use run_e2e.sh --platform a800 for single-host simulation.")
-    if not sizes or len(set(sizes)) != len(sizes) or set(sizes) - {4, 8, 16}:
+    available = len(inventory["nodes"])
+    if sizes is None:
+        sizes = [n for n in SCALES if n <= available]
+        if not sizes:
+            raise ValueError("Scalability requires at least 4 configured workers")
+    if not sizes or len(set(sizes)) != len(sizes) or set(sizes).difference(SCALES):
         raise ValueError("Choose distinct node counts from 4, 8, 16")
     sizes = sorted(sizes)
-    if len(inventory["nodes"]) < max(sizes):
-        raise ValueError("Inventory has fewer workers than the requested maximum scale")
+    if available < max(sizes):
+        raise ValueError(f"Requested {max(sizes)} nodes but only {available} are configured. "
+                         "Choose a smaller --nodes selection or pass a larger --cluster inventory.")
     if [n["id"] for n in inventory["nodes"]] != list(range(len(inventory["nodes"]))):
         raise ValueError("Inventory node IDs must be ordered from zero")
     model = copy.deepcopy(specification["model"])
@@ -40,7 +51,7 @@ def profiles(inventory, specification, sizes, schemes=None):
 def run(args):
     if args.build and args.build_manifest:
         raise ValueError("Choose --build or --build-manifest, not both")
-    inventory = read_json(inventory_path(args.cluster, "cluster16", args.dry_run))
+    inventory = l20.inventory(args)
     spec = read_json(repo_path(args.config))
     plans, model = profiles(inventory, spec, args.nodes, args.schemes)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,73}", args.run_id): raise ValueError("Invalid parent run ID")
@@ -48,7 +59,7 @@ def run(args):
     if args.dry_run:
         import json
         print(json.dumps(dict(kind="scalability", platform="L20", model=model, run_id=args.run_id,
-            source_digest=source["digest"], ssh_executed=False,
+            source_digest=source["digest"], ssh_executed=False, gpu_executed=False,
             scales=[dict(nodes=p["nodes"], parallelism=p["config"]["parallelism"],
                          cases=cases(p["config"]), workflow=controller.execution_plan(p["config"], cases(p["config"])),
                          example=job(p["cluster"], p["config"], cases(p["config"])[0], p["cluster"]["nodes"][0],
@@ -56,6 +67,7 @@ def run(args):
                                      args.run_id+f"-n{p['nodes']}", 1, "save", inventory.get("master_port_base",26000)))
                     for p in plans]), indent=2)); return
     for p in plans: validate(p["cluster"], p["config"], real=True)
+    print("SCALE_PLAN", *(p["nodes"] for p in plans), flush=True)
     directory = ROOT/"AE/results"/args.run_id
     identity = digest(dict(source=source["digest"], plans=plans))
     if directory.exists():
@@ -118,21 +130,23 @@ def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cluster", help="L20 inventory (default AE/configs/cluster16.local.json)")
+    parser = argparse.ArgumentParser(prog="bash AE/run_scalability.sh", description=__doc__)
+    parser.add_argument("--cluster", help="Manual L20 inventory instead of the shared L20 build")
     parser.add_argument("--config", default=str(ROOT/"AE/configs/scalability.example.json"))
-    parser.add_argument("--nodes", nargs="+", type=int, choices=(4,8,16), default=[4,8,16])
+    parser.add_argument("--nodes", nargs="+", type=int, choices=SCALES,
+                        help="Select sizes, e.g. --nodes 8 or --nodes 4 8. "
+                             "Default: all supported sizes that fit the configured inventory.")
     parser.add_argument("--schemes", nargs="+", choices=SCHEMES)
     parser.add_argument("--run-id", default="l20-scale", help="Name under AE/results/ (default l20-scale)")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--build", action="store_true", help="Build the largest selected subset once before running")
+    parser.add_argument("--build", action="store_true", help="Build before running (discover all workers with AE/hosts.txt)")
     parser.add_argument("--build-manifest")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--keep-checkpoints", action="store_true")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try: run(args)
-    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print("SCALABILITY_ERROR:", exc, file=__import__("sys").stderr); raise SystemExit(1)
 
 

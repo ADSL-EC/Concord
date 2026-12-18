@@ -4,7 +4,8 @@
 
 Both environments have the code, dependencies, inputs and configuration ready.
 After login, run `cd /workspace/Megatron-LM` and follow the commands for that
-platform. The first experiment on each platform builds its native modules with `--build`.
+platform. A800 builds with the first experiment. On L20, build once before
+running either experiment.
 
 | Where to run | Experiments | Paper figures |
 | --- | --- | --- |
@@ -49,12 +50,13 @@ jobs and collects results over internal SSH. Keep the private key on your own co
 
 **Wait for the final completion message and the shell prompt before continuing.**
 
+- For the standalone L20 build, wait for `BUILD_COMPLETE`.
 - For L20 scalability, wait for `SCALABILITY_COMPLETE`. Each node count prints
   its own `RUN_COMPLETE` while the sweep is in progress.
 - For E2E, Piggyback and coding parameters, wait for `RUN_COMPLETE`.
 
-Both messages include the results directory. `BUILD_COMPLETE` and `CASE_COMPLETE`
-mark intermediate steps.
+The experiment completion messages include the results directory.
+`CASE_COMPLETE` marks an intermediate step.
 
 ### If an experiment fails
 
@@ -67,7 +69,7 @@ run's results and removes its checkpoints.
 | --- | --- |
 | A800 E2E | `bash AE/cleanup.sh --platform a800 --run-id a800-main` |
 | A800 Piggyback | `bash AE/cleanup.sh --platform a800 --run-id a800-fig16` |
-| L20 scalability (all three sizes) | `bash AE/cleanup.sh --platform l20 --run-id l20-scale` |
+| L20 scalability (all selected sizes) | `bash AE/cleanup.sh --platform l20 --run-id l20-scale` |
 | L20 coding parameters | `bash AE/cleanup.sh --platform l20 --run-id l20-fig13` |
 
 Wait for `CLEANUP_COMPLETE`, then repeat the failed experiment command.
@@ -111,19 +113,25 @@ step, which can overlap with recovery.
 
 ## Scalability and coding parameters on L20
 
-Run both experiments on the designated control node. They use GPT-14B and
-indexed WikiText-en on L20 servers with eight GPUs each. Scalability builds
-the modules once on all 16 servers. The coding experiment reuses that build.
+Run these commands on the designated control node. Both experiments use GPT-14B
+and indexed WikiText-en. The build reads the prepared `AE/hosts.txt`, detects
+the available servers and prints the supported sizes under `L20_SCALES`.
+Both experiments reuse the same worker list and compiled modules.
 
 ```bash
 cd /workspace/Megatron-LM
-bash AE/run_scalability.sh --build
+bash AE/build.sh
+bash AE/run_scalability.sh
 bash AE/run_coding.sh
 bash AE/plot.sh --platform l20
 ```
 
-**Figure 12 · Scalability.** The sweep compares all five schemes on 4, 8 and
-16 servers in sequence. Open **`AE/results/l20-scale/figures/`** for
+**Figure 12 · Scalability.** The default sweep runs all supported sizes
+(4, 8 and 16). With eight servers it runs 4 and 8. Use
+`bash AE/run_scalability.sh --nodes 8` for eight only, or `--nodes 4 8` for
+both sizes on a larger cluster. With only four servers, skip the coding
+command and plot Figure 12 with `bash AE/plot.sh --platform l20 --only scale`.
+Open **`AE/results/l20-scale/figures/`** for
 `fig12.pdf` and `fig12.png`. Each point shows `mean_s` for one node count
 and scheme from `AE/results/l20-scale/summary.csv`.
 

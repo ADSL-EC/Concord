@@ -184,7 +184,7 @@ def parity_panels(rows):
 
 
 def scale_points(rows, *, intervals=False):
-    """Select E2E measurements only. Missing node counts must break the line."""
+    """Select E2E measurements only. Failed measurements break the line."""
     points = {}
     for row in rows:
         op, scheme = row["operation"], row["scheme"]
@@ -208,9 +208,11 @@ def line_panels(rows, kind):
     missing = (math.nan, 0.)
     if kind == "scale":
         points = scale_points(rows, intervals=True)
-        series = {s: (*SCHEMES[s], marker) for s, marker in zip(SCHEMES, "os^vD")}
-        panels = [(title, SCALE_NODES, [[points.get((op, s, n), missing) for n in SCALE_NODES]
-                                        for s in series]) for op, (_, title) in SCALE_PANELS.items()]
+        sizes = tuple(sorted({n for _, _, n in points}))
+        selected = {scheme for _, scheme, _ in points}
+        series = {s: (*SCHEMES[s], marker) for s, marker in zip(SCHEMES, "os^vD") if s in selected}
+        panels = [(title, sizes, [[points.get((op, s, n), missing) for n in sizes]
+                                   for s in series]) for op, (_, title) in SCALE_PANELS.items()]
         return "fig12", panels, series
 
     points = {}

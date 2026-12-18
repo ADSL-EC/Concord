@@ -38,6 +38,20 @@ class ScalabilityTests(unittest.TestCase):
         for sizes in ([], [4, 4], [2]):
             with self.assertRaises(ValueError): scalability.profiles(self.inventory, self.spec, sizes)
 
+    def test_default_sizes_follow_inventory_and_explicit_selection_is_exact(self):
+        for count, expected in [(4, [4]), (8, [4, 8]), (16, [4, 8, 16])]:
+            inventory = dict(self.inventory, nodes=self.inventory["nodes"][:count])
+            for selection, sizes in [(None, expected), ([count], [count])]:
+                plans, _ = scalability.profiles(inventory, self.spec, selection)
+                self.assertEqual([p["nodes"] for p in plans], sizes)
+                for plan in plans:
+                    self.assertEqual(plan["cluster"]["nodes"], inventory["nodes"][:plan["nodes"]])
+                    self.assertEqual(plan["config"]["parallelism"]["pp"], plan["nodes"])
+        with self.assertRaisesRegex(ValueError, "only 8"):
+            scalability.profiles(self.plans[1]["cluster"], self.spec, [4, 16])
+        with self.assertRaisesRegex(ValueError, "at least 4"):
+            scalability.profiles(dict(self.inventory, nodes=[]), self.spec, None)
+
     def test_coding_and_failure_layouts(self):
         for p in self.plans:
             n = p["nodes"]
@@ -106,9 +120,16 @@ class ScalabilityTests(unittest.TestCase):
         self.assertEqual(set(results.values()), set(range(16)))
 
     def test_top_level_dispatch_builds_once_and_shares_one_lock(self):
+        for count, selection, expected in [(16, [4, 8, 16], [4, 8, 16]), (8, None, [4, 8]),
+                                           (16, [8], [8]), (8, [8], [8]), (16, [4, 8], [4, 8])]:
+            with self.subTest(count=count, selection=selection):
+                self.check_dispatch(count, selection, expected)
+
+    def check_dispatch(self, count, selection, expected):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inventory = copy.deepcopy(self.inventory)
+            inventory["nodes"] = inventory["nodes"][:count]
             for n in inventory["nodes"]:
                 n["control_ip"] = f"10.0.0.{n['id']+1}"
                 n["checkpoint_ips"] = [n["control_ip"]]*8
@@ -118,7 +139,7 @@ class ScalabilityTests(unittest.TestCase):
             calls = []
             def build(args):
                 cluster = common.read_json(args.cluster)
-                self.assertEqual(len(cluster["nodes"]), 16)
+                self.assertEqual(len(cluster["nodes"]), max(expected))
                 path = root/"built.json"
                 common.write_json(path, dict(status="built", cluster=cluster, source=source))
                 return path
@@ -126,7 +147,7 @@ class ScalabilityTests(unittest.TestCase):
                 cluster = common.read_json(args.cluster)
                 calls.append((len(cluster["nodes"]), args.lock_token, args.build_manifest))
             args = argparse.Namespace(cluster=str(root/"inventory.json"), config=str(root/"spec.json"),
-                nodes=[4,8,16], schemes=None, run_id="dispatch", dry_run=False,
+                nodes=selection, schemes=None, run_id="dispatch", dry_run=False,
                 resume=False, build=True, build_manifest=None, keep_checkpoints=False)
             with patch.object(scalability, "ROOT", root), patch.object(controller, "snapshot", return_value=(source,b"")), \
                  patch.object(controller, "build", side_effect=build) as build_mock, \
@@ -136,7 +157,8 @@ class ScalabilityTests(unittest.TestCase):
                 scalability.run(args)
             build_mock.assert_called_once()
             acquire.assert_called_once(); release.assert_called_once()
-            self.assertEqual([c[0] for c in calls], [4,8,16])
+            self.assertEqual(len(acquire.call_args.args[0]["nodes"]), max(expected))
+            self.assertEqual([c[0] for c in calls], expected)
             self.assertEqual({c[1] for c in calls}, {acquire.call_args.args[1]})
             self.assertEqual({c[2] for c in calls}, {str(root/"built.json")})
             self.assertEqual(common.read_json(root/"AE/results/dispatch/manifest.json")["status"], "completed")

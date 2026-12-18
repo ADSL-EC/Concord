@@ -1,3 +1,4 @@
 /build/
 /results/
 /configs/*.local.json
+/hosts.txt

@@ -27,7 +27,7 @@ def snapshot():
     for p in (ROOT / "AE").rglob("*"):
         if not p.is_file(): continue
         name = p.relative_to(ROOT).as_posix()
-        if any(x in p.relative_to(ROOT / "AE").parts for x in ("build", "results", "__pycache__")) or name.endswith(".local.json"):
+        if any(x in p.relative_to(ROOT / "AE").parts for x in ("build", "results", "__pycache__")) or name.endswith((".local.json", "/hosts.txt")):
             continue
         names.add(name)
     data = {name: (ROOT / name).read_bytes() for name in sorted(names) if (ROOT/name).is_file()}
@@ -46,6 +46,8 @@ def snapshot():
 
 def remote(cluster, node, action, stdin=None):
     script = "cleanup_worker.py" if action["action"] == "cleanup_run" else "node.py"
+    if action["action"] in ("probe", "install_data", "indices"):
+        script = "l20_worker.py"
     worker = (ROOT / "AE/scripts" / script).read_text(encoding="utf-8")
     payload = base64.b64encode(json.dumps(action).encode()).decode()
     command = shlex.join([cluster["python"], "-c", worker, payload])
@@ -58,7 +60,11 @@ def remote(cluster, node, action, stdin=None):
     p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        timeout=action.get("timeout", 90) + 90)
     if p.returncode:
-        raise RuntimeError(f"node{node['id']} {action['action']}: " + p.stderr.decode(errors="replace")[-8000:])
+        error = p.stderr.decode(errors="replace")[-8000:]
+        if action["action"] == "probe" and p.returncode == 255 and re.search(
+                r"Connection (?:timed out|refused)|No route to host|Network is unreachable", error, re.I):
+            return {"offline": error.strip()}
+        raise RuntimeError(f"node{node['id']} ({node.get('ssh_host', 'local')}) {action['action']}: " + error)
     lines = p.stdout.decode("utf-8").splitlines()
     results = [line[len("AE_NODE_RESULT "):] for line in lines if line.startswith("AE_NODE_RESULT ")]
     if len(results) != 1: raise RuntimeError("Worker did not return one structured response")
@@ -95,10 +101,14 @@ def parallel(cluster, actions, stdin=None):
 
 def build(args):
     cluster = read_json(repo_path(args.cluster)); config = read_json(repo_path(args.config))
-    validate(cluster, config, real=not args.dry_run)
+    return build_cluster(cluster, config, args.dry_run)
+
+
+def build_cluster(cluster, config, dry_run, discovery=None):
+    validate(cluster, config, real=not dry_run)
     source, archive = snapshot()
     repos = {str(n["id"]): cluster["repository"].rstrip("/") + "/" + source["digest"][:16] for n in cluster["nodes"]}
-    if args.dry_run:
+    if dry_run:
         print(json.dumps(dict(action="build", source_digest=source["digest"], repositories=repos,
                               schemes=config["schemes"], ssh_executed=False), indent=2)); return
     build_id = time.strftime("%Y%m%dT%H%M%S") + "-" + source["digest"][:8]
@@ -117,12 +127,18 @@ def build(args):
         action = dict(actions[cluster["nodes"][0]["id"]], nodes=cluster["nodes"])
         actions = {n["id"]:action for n in cluster["nodes"]}
     manifest = dict(status="building", cluster=cluster, source=source, repositories=repos)
+    if discovery:
+        manifest["discovery"] = discovery
+        write_json(directory / "cluster.local.json", cluster)
     write_json(directory / "manifest.json", manifest)
     try:
         manifest["workers"] = parallel(cluster, actions, archive)
         datasets = [w["environment"]["data_files"] for w in manifest["workers"].values()]
         if any(data != datasets[0] for data in datasets[1:]):
             raise RuntimeError("Dataset/tokenizer checksums differ between workers")
+        if discovery:
+            from l20 import prepare_indices
+            manifest["indices"] = prepare_indices(cluster, config, repos)
         manifest["status"] = "built"
     except Exception as exc:
         manifest.update(status="failed", error=str(exc)); raise
@@ -139,6 +155,8 @@ def build(args):
                 print("BUILD_LOG_COLLECTION_WARNING", str(exc), file=sys.stderr)
         write_json(directory / "manifest.json", manifest)
     write_json(ROOT / "AE/build/latest.json", {"manifest": str(directory / "manifest.json")})
+    if discovery:
+        write_json(ROOT / "AE/build/l20.json", {"manifest": str(directory / "manifest.json")})
     print("BUILD_COMPLETE", directory / "manifest.json")
     return directory / "manifest.json"
 
@@ -473,8 +491,15 @@ def run(args):
     if not inherited_lock: acquire(cluster, token, args.run_id)
     try:
         mark_running(directory, state, token)
+        indices = built.get("indices")
+        if indices:
+            from l20 import index_spec, prepare_indices
+            if index_spec(cluster, config) != indices["spec"]:
+                indices = prepare_indices(cluster, config, built["repositories"])
         parallel(cluster, {n["id"]: dict(action="verify", repository=built["repositories"][str(n["id"])],
-            source_digest=source["digest"], environment=built["workers"][str(n["id"])]["environment"], timeout=600) for n in cluster["nodes"]})
+            source_digest=source["digest"], environment=built["workers"][str(n["id"])]["environment"],
+            discovered_node=n if built.get("discovery") else None, network=cluster["network"],
+            indices=indices, timeout=600) for n in cluster["nodes"]})
         execute_workloads(state, args, cluster, config, built, source, directory)
         state["status"] = "completed"
     except BaseException:
@@ -525,8 +550,12 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("build", "run"):
         p = sub.add_parser(name)
-        p.add_argument("--cluster", required=True)
-        p.add_argument("--config", default=str(ROOT/"AE/configs/e2e.example.json"))
+        source = p.add_mutually_exclusive_group(required=name == "run")
+        source.add_argument("--cluster", help="Use a manually configured inventory")
+        if name == "build":
+            source.add_argument("--hosts", help="Discover L20 workers from this file (default AE/hosts.txt)")
+            p.add_argument("--template", help="Override cluster16.example.json paths and network settings")
+        p.add_argument("--config", default=str(ROOT/"AE/configs/e2e.example.json") if name == "run" else None)
         p.add_argument("--dry-run", action="store_true")
         if name == "run":
             p.add_argument("--run-id", required=True)
@@ -541,8 +570,19 @@ def main():
     args = parser.parse_args()
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    try: {"build": build, "run": run, "status": status, "stop": stop}[args.command](args)
-    except (ValueError, RuntimeError, FileNotFoundError, subprocess.SubprocessError) as exc:
+    try:
+        if args.command == "build":
+            if not args.cluster:
+                if args.config:
+                    parser.error("--config requires --cluster")
+                import l20
+                return l20.build(repo_path(args.hosts or "AE/hosts.txt"), args.dry_run,
+                                 repo_path(args.template) if args.template else None)
+            if args.template:
+                parser.error("--template is for host discovery only")
+            args.config = args.config or str(ROOT/"AE/configs/e2e.example.json")
+        {"build": build, "run": run, "status": status, "stop": stop}[args.command](args)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print("AE_ERROR:", exc, file=sys.stderr); raise SystemExit(1)
 
 

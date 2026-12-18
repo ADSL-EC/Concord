@@ -94,6 +94,17 @@ class PlotTests(unittest.TestCase):
         self.assertEqual(curve[:2], [(2.5, .125), (1.25, .125)])
         self.assertTrue(math.isnan(curve[2][0]))
 
+    def test_scale_panels_only_include_requested_sizes(self):
+        for sizes in [(8,), (4, 8), (4, 8, 16)]:
+            rows = [r for r in scale_fixture() if int(r["nodes"]) in sizes]
+            name, panels, series = plot.line_panels(rows, "scale")
+            self.assertEqual(name, "fig12")
+            self.assertEqual(len(series), 5)
+            self.assertEqual(len(panels), 3)
+            for _, ticks, curves in panels:
+                self.assertEqual(ticks, sizes)
+                self.assertTrue(all(len(c) == len(sizes) for c in curves))
+
     def test_l20_coding_still_works_without_scale(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(plot, "ROOT", Path(tmp)), \
                 patch.object(sys, "argv", ["plot.py", "--platform", "l20"]), patch.object(plot, "render") as render:

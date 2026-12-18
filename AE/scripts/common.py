@@ -29,6 +29,9 @@ def inventory_path(path, name, dry_run):
     """Explicit paths win. Only an offline preview may fall back to an example."""
     if path:
         return repo_path(path)
+    pointer = ROOT / "AE/build/l20.json"
+    if name == "cluster16" and pointer.is_file():
+        return repo_path(read_json(pointer)["manifest"]).with_name("cluster.local.json")
     configs = ROOT / "AE/configs"
     local = configs / f"{name}.local.json"
     if local.is_file():

@@ -67,7 +67,7 @@ def environment(gpu_checks=True):
         torch=torch.__version__, cuda=torch.version.cuda, cuda_available=torch.cuda.is_available() if gpu_checks else None,
         nccl_available=torch.distributed.is_nccl_available(), cpu_affinity=sorted(os.sched_getaffinity(0)),
         gpu_names=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if gpu_checks else [],
-        rdma_devices=[p.name for p in Path("/sys/class/infiniband").glob("*")], packages={})
+        rdma_devices=sorted(p.name for p in Path("/sys/class/infiniband").glob("*")), packages={})
     for module in ("transformer_engine.pytorch", "apex", "pybind11", "numpy", "einops"):
         importlib.import_module(module)
     for package in ("torch", "transformer-engine", "apex", "numpy", "pybind11", "einops"):
@@ -184,8 +184,12 @@ def compile_extensions(repo, selected, timeout=1200):
             not Path(name).is_file() or hashlib.sha256(Path(name).read_bytes()).hexdigest() != checksum
             for name, checksum in (existing or {}).get("outputs", {}).items()):
         for i, (cwd, argv) in enumerate(commands):
-            with (build_dir / f"build-{i}.log").open("w") as log:
-                subprocess.run(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+            log_path = build_dir / f"build-{i}.log"
+            with log_path.open("w") as log:
+                result = subprocess.run(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+            if result.returncode:
+                tail = log_path.read_text(errors="replace")[-2500:]
+                raise RuntimeError(f"Compilation failed (exit {result.returncode}), see {log_path}\n{tail}")
         outputs = [repo / "megatron/core/datasets" / ("helpers_cpp"+suffix)]
         outputs += [strategies / (name+suffix) for name in sorted(set(
             "gemini_replicas_native" if s.startswith("gemini") else s+"_native" for s in selected))]
@@ -200,7 +204,19 @@ def compile_extensions(repo, selected, timeout=1200):
 
 def verify(payload):
     check_tree(Path(payload["repository"]), payload["source_digest"])
+    if payload.get("discovered_node"):
+        sys.path.insert(0, str(Path(payload["repository"]) / "AE/scripts"))
+        from l20_worker import topology, cache_identity
+        node, interface = topology()
+        if (interface != payload["network"]["socket_interface"]
+                or any(payload["discovered_node"][key] != value for key, value in node.items())):
+            raise RuntimeError("Worker topology changed. Run bash AE/build.sh again.")
+        files = payload["indices"]["files"]
+        if cache_identity(files) != files:
+            raise RuntimeError("Dataset index cache changed. Run bash AE/build.sh again.")
     current = environment()
+    if payload.get("discovered_node") and not current["peer_memory_loaded"]:
+        raise RuntimeError("Load nvidia_peermem before starting the experiment")
     old = payload["environment"]
     if old.get("nic_limiter"):
         library = old["nic_limiter"]
