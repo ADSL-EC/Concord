@@ -1,5 +1,7 @@
 # Concord
 
+**[Concord paper (PDF)](AE/Concord.pdf)**
+
 > **[Artifact Evaluation (AE) Guide](AE/README.md)**
 >
 > Start here to access the reviewer environments, run the A800 and L20 experiments, and generate the paper figures.

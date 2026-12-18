@@ -1,5 +1,7 @@
 # Concord Artifact Evaluation
 
+**[Concord paper (PDF)](Concord.pdf)**
+
 **Experiment recordings** · [A800 — E2E and Piggyback](https://drive.google.com/file/d/1gb_COk5rWv0usr3vKquf4O8wOlqzxZ1d/view?usp=drive_link) · [L20 — Scalability and coding parameters](https://drive.google.com/file/d/1HK5sx-ZuXXjOK-iE75vRXfnGYohAEKP2/view?usp=drive_link)
 
 Both environments have the code, dependencies, inputs and configuration ready.
