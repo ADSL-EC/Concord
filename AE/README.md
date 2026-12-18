@@ -9,18 +9,30 @@ After login, run `cd /workspace/Megatron-LM` and follow the commands for that
 platform. A800 builds with the first experiment. On L20, build once before
 running either experiment.
 
-| Where to run | Experiments | Paper figures |
-| --- | --- | --- |
-| [A800 container](#main-experiments-on-a800) | E2E, then Piggyback | 9–11, 15, 16 |
-| [L20 control node](#scalability-and-coding-parameters-on-l20) | Scalability, then coding parameters | 12, 13 |
+| Where to run | Experiments | Paper figures | Estimated runtime |
+| --- | --- | --- | --- |
+| [A800 container](#main-experiments-on-a800) | E2E, then Piggyback | 9–11, 15, 16 | 50 min (40 min for E2E + 10 min for Piggyback) |
+| [L20 control node](#scalability-and-coding-parameters-on-l20) | Scalability, then coding parameters | 12, 13 | 1 h 40 min with eight servers |
+
+The L20 estimate covers the four- and eight-node runs for Figure 12 and
+all five configurations for Figure 13. A 16-node run takes additional time.
 
 ## Reviewer access
+
+**Please leave a HotCRP comment when you start using a platform and another
+when you finish.** Mention which platform you are using (A800 or L20) so
+other reviewers know when it is available.
 
 We will share one SSH private key for both A800 (our lab machine) and L20
 (we rent from Alibaba Cloud and provide as needed) in a **HotCRP** comment
 for artifact reviewers. Save it locally as `concord_ae` and run
 `chmod 600 concord_ae` on Linux or macOS. Run the SSH commands below from
 the directory containing the key.
+
+After logging in, start a terminal session with `tmux new -s ae` and run
+the commands for your platform inside it. If SSH disconnects, the experiment
+keeps running. Log back in to the same machine and run `tmux attach -t ae`
+to return to the session. To detach intentionally, press `Ctrl+b`, then `d`.
 
 ### A800
 
