@@ -93,25 +93,58 @@ bash AE/run_piggyback.sh --platform a800
 bash AE/plot.sh --platform a800
 ```
 
-Open **`AE/results/a800-figures/`** for the PDF and PNG plots.
+Open **`AE/results/a800-figures/`** for your PNG and PDF plots. Compare them
+with the reference run below. Select any plot to open its PDF.
 
-| Figure | What to compare | Table under `AE/results/` |
+| Experiment | Reference plots | Tables under `AE/results/` |
 | --- | --- | --- |
-| 9 | Saving time and iteration time including saving | `a800-main/summary.csv` |
-| 10 | Software (SW) and single-node hardware (HW1) recovery | `a800-main/summary.csv` |
-| 11 | Two-node hardware recovery (HW2) and wasted time | `a800-main/summary.csv` |
-| 15 | Stage timings from the same Save and HW1 jobs | `a800-main/breakdown.csv` |
-| 16 | Save, HW1 and the following training step with asynchronous parity off and on | `a800-fig16/fig16.csv` |
+| E2E | [Fig. 9](#figure-9-checkpoint-saving), [Fig. 10](#figure-10-single-failure-recovery), [Fig. 11](#figure-11-two-node-recovery) | `a800-main/summary.csv`, `a800-main/training_baseline.csv` |
+| E2E breakdown | [Fig. 15](#figure-15-stage-timings) | `a800-main/breakdown.csv` |
+| Piggyback | [Fig. 16](#figure-16-asynchronous-parity) | `a800-fig16/fig16.csv` |
 
-**E2E** runs 19 cases across Gemini (`gemini2`), Gemini3, BasicEC, ECCheck and
-Concord. Gemini2 has two replicas and cannot recover from two node failures.
-E2E also measures the mean training-only step time T in `a800-main/training_baseline.csv`.
-Figure 9 adds T to saving time. Figure 11 adds T to HW2 recovery time.
+### E2E results
 
-**Piggyback** reuses the E2E build. It runs Concord Save and HW1 with asynchronous
-parity disabled, then enabled. A positive `reduction_pct` means that enabling
-asynchronous parity reduced elapsed time. Figure 16 uses the measured next
-step, which can overlap with recovery.
+E2E runs 19 cases across Gemini (`gemini2`), Gemini3, BasicEC, ECCheck and
+Concord. It also measures the mean training-only step time *T* separately.
+
+#### Figure 9. Checkpoint saving
+
+Panel (a) shows iteration time, calculated by adding *T* to the checkpoint
+saving time in panel (b).
+
+[![Figure 9. Training iteration and checkpoint saving times for five schemes on A800](figures/a800/fig09.png)](figures/a800/fig09.pdf)
+
+#### Figure 10. Single failure recovery
+
+Panel (a) compares recovery times after a software failure (SW). Panel (b)
+shows recovery times after a single-node hardware failure (HW1).
+
+[![Figure 10. Software and single-node hardware recovery times on A800](figures/a800/fig10.png)](figures/a800/fig10.pdf)
+
+#### Figure 11. Two-node recovery
+
+Panel (a) shows recovery after two node failures (HW2). Panel (b) adds *T*
+to obtain wasted time. The red crosses mark Gemini's two-replica configuration,
+which cannot recover from both failures.
+
+[![Figure 11. Two-node recovery time and wasted time on A800](figures/a800/fig11.png)](figures/a800/fig11.pdf)
+
+#### Figure 15. Stage timings
+
+The outlines show end-to-end times from the same Save and HW1 runs.
+The colored bars show the durations of individual stages, which can overlap.
+
+[![Figure 15. Data copies, network transfer and coding within saving and recovery on A800](figures/a800/fig15.png)](figures/a800/fig15.pdf)
+
+### Piggyback results
+
+#### Figure 16. Asynchronous parity
+
+Piggyback reuses the E2E build and runs Concord with asynchronous parity
+off, then on. Each row compares the operation and the following training
+step. A positive `reduction_pct` in the CSV indicates a shorter time.
+
+[![Figure 16. Concord saving, hardware recovery and next-iteration times with piggyback off and on](figures/a800/fig16.png)](figures/a800/fig16.pdf)
 
 ## Scalability and coding parameters on L20
 
@@ -128,14 +161,28 @@ bash AE/run_coding.sh
 bash AE/plot.sh --platform l20
 ```
 
-**Figure 12 · Scalability.** The default sweep runs all supported sizes
+The default sweep runs all supported sizes
 (4, 8 and 16). With eight servers it runs 4 and 8. Use
 `bash AE/run_scalability.sh --nodes 8` for eight only, or `--nodes 4 8` for
 both sizes on a larger cluster. With only four servers, skip the coding
 command and plot Figure 12 with `bash AE/plot.sh --platform l20 --only scale`.
-Open **`AE/results/l20-scale/figures/`** for
-`fig12.pdf` and `fig12.png`. Each point shows `mean_s` for one node count
-and scheme from `AE/results/l20-scale/summary.csv`.
+
+Select either reference plot below to open its PDF.
+
+| Experiment | Reference plot | Table under `AE/results/` | Plot directory under `AE/results/` |
+| --- | --- | --- | --- |
+| Scalability | [Fig. 12](#figure-12-scalability) | `l20-scale/summary.csv` | `l20-scale/figures/` |
+| Coding parameters | [Fig. 13](#figure-13-coding-parameters) | `l20-fig13/fig13.csv` | `l20-fig13/figures/` |
+
+### Figure 12. Scalability
+
+The reference run used four and eight L20 servers. Each point shows
+`mean_s` for one scheme and node count.
+
+[![Figure 12. Checkpoint saving, software recovery and single-node hardware recovery for five schemes on four and eight L20 servers](figures/l20/fig12.png)](figures/l20/fig12.pdf)
+
+For the eight-node Concord HW1 point, we repaired checkpoint parity before
+rerunning recovery. The reported time excludes that one-time repair.
 
 | Panel | `operation` | `metric` |
 | --- | --- | --- |
@@ -146,12 +193,13 @@ and scheme from `AE/results/l20-scale/summary.csv`.
 For ECCheck SW, one node per four-node group recovers. The `failed_node_count`
 column records 1, 2 and 4 affected nodes at the three sizes.
 
-**Figure 13 · Coding parameters.** Concord uses the first eight servers.
-The five rows of `AE/results/l20-fig13/fig13.csv` give Save, SW and HW1 means.
-Panel (a) fixes the parity block count m at 2 and varies the data block count
-k over 2, 4 and 6. Panel (b) fixes k at 2 and varies m over 2, 3 and 4.
-Both panels share the (2, 2) run. Open **`AE/results/l20-fig13/figures/`**
-for `fig13.pdf` and `fig13.png`.
+### Figure 13. Coding parameters
+
+Concord uses the first eight servers. Panel (a) fixes the parity block count
+*m* at 2 and varies the data block count *k* over 2, 4 and 6. Panel (b) fixes
+*k* at 2 and varies *m* over 2, 3 and 4. Both panels share the (2, 2) run.
+
+[![Figure 13. Concord saving and recovery times for five coding configurations on eight L20 servers](figures/l20/fig13.png)](figures/l20/fig13.pdf)
 
 ## Reading the results
 
