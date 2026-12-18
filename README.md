@@ -1,6 +1,6 @@
 # Concord
 
-**[Concord paper (PDF)](AE/Concord.pdf)**
+**See the original paper:** [Concord paper (PDF)](AE/Concord.pdf)
 
 > **[Artifact Evaluation (AE) Guide](AE/README.md)**
 >
