@@ -16,8 +16,9 @@ running either experiment.
 
 ## Reviewer access
 
-We will share one SSH private key for both A800 and L20 in a **HotCRP**
-comment for artifact reviewers. Save it locally as `concord_ae` and run
+We will share one SSH private key for both A800 (our lab machine) and L20
+(we rent from Alibaba Cloud and provide as needed) in a **HotCRP** comment
+for artifact reviewers. Save it locally as `concord_ae` and run
 `chmod 600 concord_ae` on Linux or macOS. Run the SSH commands below from
 the directory containing the key.
 
